@@ -1,39 +1,6 @@
-import React from "react";
 
-const devices = [
-  {
-    id: "DEV-001",
-    name: "Temperature Sensor A1",
-    type: "Temperature",
-    value: "28.4 °C",
-    status: "Online",
-    location: "Production Floor"
-  },
-  {
-    id: "DEV-002",
-    name: "Humidity Sensor B2",
-    type: "Humidity",
-    value: "64 %",
-    status: "Online",
-    location: "Storage Room"
-  },
-  {
-    id: "DEV-003",
-    name: "Pressure Sensor C3",
-    type: "Pressure",
-    value: "8.2 bar",
-    status: "Offline",
-    location: "Pipeline Unit"
-  },
-  {
-    id: "DEV-004",
-    name: "Vibration Sensor D4",
-    type: "Vibration",
-    value: "5.6 mm/s",
-    status: "Online",
-    location: "Motor Section"
-  }
-];
+import React, { useCallback, useEffect, useState } from "react";
+import { getDevices } from "../services/api";
 
 function MetricCard({ title, value, description }) {
   return (
@@ -46,9 +13,34 @@ function MetricCard({ title, value, description }) {
 }
 
 export default function Dashboard() {
+  const [devices, setDevices] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+
+  const fetchDevices = useCallback(async () => {
+    try {
+      const response = await getDevices();
+      setDevices(response.data || []);
+      setError("");
+    } catch (err) {
+      setError(err.message || "Failed to load devices");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchDevices();
+
+    const interval = setInterval(fetchDevices, 10000);
+    return () => clearInterval(interval);
+  }, [fetchDevices]);
+
   const onlineDevices = devices.filter(
-    device => device.status === "Online"
+    (device) => device.status === "online"
   ).length;
+
+  const offlineDevices = devices.length - onlineDevices;
 
   return (
     <main className="dashboard">
@@ -169,6 +161,15 @@ export default function Dashboard() {
           background: #fee2e2;
         }
 
+        .message {
+          padding: 16px;
+          color: #718096;
+        }
+
+        .error {
+          color: #b91c1c;
+        }
+
         @media (max-width: 900px) {
           .metric-grid {
             grid-template-columns: repeat(2, 1fr);
@@ -186,70 +187,88 @@ export default function Dashboard() {
           <h1>NexusFlow Dashboard</h1>
           <p>Industrial IoT Monitoring & Device Management</p>
         </div>
-        <span className="live-label">● Monitoring Overview</span>
+        <span className="live-label">● Live Monitoring</span>
       </header>
 
       <section className="metric-grid">
         <MetricCard
           title="Total Devices"
-          value={devices.length}
-          description="Registered IoT devices"
+          value={loading ? "..." : devices.length}
+          description="Devices reporting telemetry"
         />
         <MetricCard
           title="Online Devices"
-          value={onlineDevices}
+          value={loading ? "..." : onlineDevices}
           description="Currently connected"
         />
         <MetricCard
           title="Offline Devices"
-          value={devices.length - onlineDevices}
+          value={loading ? "..." : offlineDevices}
           description="Require attention"
         />
         <MetricCard
           title="Active Alerts"
-          value="02"
-          description="Pending investigation"
+          value="--"
+          description="Alerts API not connected yet"
         />
       </section>
 
       <section className="device-section">
         <h2>Device Monitoring</h2>
 
-        <table>
-          <thead>
-            <tr>
-              <th>Device ID</th>
-              <th>Device Name</th>
-              <th>Sensor Type</th>
-              <th>Current Reading</th>
-              <th>Location</th>
-              <th>Status</th>
-            </tr>
-          </thead>
+        {loading && (
+          <p className="message">Loading devices...</p>
+        )}
 
-          <tbody>
-            {devices.map(device => (
-              <tr key={device.id}>
-                <td>{device.id}</td>
-                <td>{device.name}</td>
-                <td>{device.type}</td>
-                <td>{device.value}</td>
-                <td>{device.location}</td>
-                <td>
-                  <span
-                    className={`status ${
-                      device.status === "Online"
-                        ? "online"
-                        : "offline"
-                    }`}
-                  >
-                    {device.status}
-                  </span>
-                </td>
+        {error && (
+          <p className="message error">
+            {error}
+          </p>
+        )}
+
+        {!loading && !error && devices.length === 0 && (
+          <p className="message">No devices found.</p>
+        )}
+
+        {!loading && devices.length > 0 && (
+          <table>
+            <thead>
+              <tr>
+                <th>Device ID</th>
+                <th>Sensor Type</th>
+                <th>Current Reading</th>
+                <th>Last Reading</th>
+                <th>Status</th>
               </tr>
-            ))}
-          </tbody>
-        </table>
+            </thead>
+
+            <tbody>
+              {devices.map((device) => (
+                <tr key={device.deviceId}>
+                  <td>{device.deviceId}</td>
+                  <td>{device.sensorType}</td>
+                  <td>
+                    {device.value} {device.unit}
+                  </td>
+                  <td>
+                    {new Date(device.timestamp).toLocaleString()}
+                  </td>
+                  <td>
+                    <span
+                      className={`status ${
+                        device.status === "online"
+                          ? "online"
+                          : "offline"
+                      }`}
+                    >
+                      {device.status}
+                    </span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
       </section>
     </main>
   );
