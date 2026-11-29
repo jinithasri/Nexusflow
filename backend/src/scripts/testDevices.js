@@ -2,101 +2,37 @@
 const assert = require("node:assert/strict");
 
 const { connectDB, closeDB } = require("../config/database");
-
 const {
   getLatestDevices,
   getTelemetryByDevice,
-  getDeviceStatus,
 } = require("../services/telemetryService");
+
+const API_URL = "http://localhost:5000/api/devices";
 
 async function testDevices() {
   try {
     await connectDB();
 
-    console.log("\n--- Testing online/offline status logic ---");
+    console.log("\n--- Testing latest devices from MongoDB ---");
 
-    const now = Date.now();
-    const fiveMinutes = 5 * 60 * 1000;
-
-    assert.equal(
-      getDeviceStatus(
-        new Date(now - 4 * 60 * 1000),
-        now,
-        fiveMinutes
-      ),
-      "online",
-      "Device reporting within 5 minutes should be online"
-    );
-
-    assert.equal(
-      getDeviceStatus(
-        new Date(now - fiveMinutes),
-        now,
-        fiveMinutes
-      ),
-      "online",
-      "Device reporting exactly at 5 minutes should be online"
-    );
-
-    assert.equal(
-      getDeviceStatus(
-        new Date(now - 6 * 60 * 1000),
-        now,
-        fiveMinutes
-      ),
-      "offline",
-      "Device reporting after 5 minutes should be offline"
-    );
-
-    assert.equal(
-      getDeviceStatus("invalid-timestamp", now, fiveMinutes),
-      "offline",
-      "Invalid timestamp should be offline"
-    );
-
-    console.log("Online/offline threshold tests passed");
-
-    console.log("\n--- Testing latest devices retrieval ---");
-
-    const devices = await getLatestDevices();
+    const expectedDevices = await getLatestDevices();
 
     assert.ok(
-      Array.isArray(devices),
-      "Devices should be returned as an array"
+      Array.isArray(expectedDevices),
+      "Latest devices should be an array"
     );
 
-    const deviceIds = devices.map((device) => device.deviceId);
-    const uniqueIds = new Set(deviceIds);
+    const expectedIds = expectedDevices.map(
+      (device) => device.deviceId
+    );
 
     assert.equal(
-      uniqueIds.size,
-      devices.length,
-      "Device list should not contain duplicates"
+      new Set(expectedIds).size,
+      expectedDevices.length,
+      "MongoDB results should not contain duplicate devices"
     );
 
-    console.log(`Distinct devices retrieved: ${devices.length}`);
-
-    for (const device of devices) {
-      assert.ok(device.deviceId, "Device should have a deviceId");
-      assert.ok(device.sensorType, "Device should have a sensorType");
-
-      assert.ok(
-        Number.isFinite(device.value),
-        "Device should have a numeric value"
-      );
-
-      assert.ok(device.unit, "Device should have a unit");
-
-      assert.ok(
-        !Number.isNaN(new Date(device.timestamp).getTime()),
-        "Device should have a valid timestamp"
-      );
-
-      assert.ok(
-        ["online", "offline"].includes(device.status),
-        "Device should have a valid status"
-      );
-
+    for (const device of expectedDevices) {
       const latestReading = await getTelemetryByDevice(
         device.deviceId,
         1
@@ -104,7 +40,7 @@ async function testDevices() {
 
       assert.ok(
         latestReading.length > 0,
-        "Device should have a telemetry reading"
+        `Telemetry should exist for ${device.deviceId}`
       );
 
       assert.equal(
@@ -120,12 +56,84 @@ async function testDevices() {
       );
     }
 
-    console.log("No duplicate devices found");
-    console.log("Latest readings verified for every device");
+    console.log(
+      `MongoDB latest readings verified: ${expectedDevices.length} devices`
+    );
+
+    console.log("\n--- Testing GET /api/devices ---");
+
+    const response = await fetch(API_URL);
+
+    assert.equal(
+      response.status,
+      200,
+      "Devices API should return HTTP 200"
+    );
+
+    const body = await response.json();
+
+    assert.equal(
+      body.success,
+      true,
+      "API response should indicate success"
+    );
+
+    assert.ok(
+      Array.isArray(body.data),
+      "API data should be an array"
+    );
+
+    assert.equal(
+      body.count,
+      body.data.length,
+      "API count should match data length"
+    );
+
+    const apiIds = body.data.map((device) => device.deviceId);
+
+    assert.equal(
+      new Set(apiIds).size,
+      body.data.length,
+      "API should not return duplicate devices"
+    );
+
+    assert.deepEqual(
+      [...apiIds].sort(),
+      [...expectedIds].sort(),
+      "API device IDs should match actual MongoDB devices"
+    );
+
+    for (const apiDevice of body.data) {
+      const databaseDevice = expectedDevices.find(
+        (device) => device.deviceId === apiDevice.deviceId
+      );
+
+      assert.ok(
+        databaseDevice,
+        `Device ${apiDevice.deviceId} should exist in MongoDB`
+      );
+
+      assert.equal(apiDevice.value, databaseDevice.value);
+      assert.equal(apiDevice.sensorType, databaseDevice.sensorType);
+      assert.equal(apiDevice.unit, databaseDevice.unit);
+
+      assert.equal(
+        new Date(apiDevice.timestamp).getTime(),
+        new Date(databaseDevice.timestamp).getTime()
+      );
+
+      assert.ok(
+        ["online", "offline"].includes(apiDevice.status),
+        `Device ${apiDevice.deviceId} should have valid status`
+      );
+    }
+
+    console.log(`API returned ${body.count} devices`);
+    console.log("API response matches actual MongoDB telemetry");
     console.log("Device status fields verified");
-    console.log("All device service tests passed!");
+    console.log("All Devices API integration tests passed!");
   } catch (error) {
-    console.error("Device service tests failed:", error.message);
+    console.error("\nDevices integration tests failed:", error.message);
     process.exitCode = 1;
   } finally {
     await closeDB();

@@ -195,4 +195,5 @@ module.exports = {
   getTelemetryByTimeRange,
   getLatestDevices,
   getDeviceStatus,
+  getOnlineThresholdMs,
 };
