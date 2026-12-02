@@ -50,4 +50,7 @@ export const saveWorkflow = (workflowPayload) =>
 export const executeWorkflow = (workflowId) =>
   apiClient.post(`/api/workflows/${workflowId}/execute`);
 
+export const getDevices = () =>
+  apiClient.get("/api/devices");
+
 export default apiClient;
