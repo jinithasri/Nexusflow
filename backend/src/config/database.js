@@ -58,6 +58,30 @@ async function connectDB() {
     }
 
     telemetryCollection = database.collection(COLLECTION_NAME);
+    // Create indexes for workflow persistence
+await database.collection("workflows").createIndex(
+  { id: 1 },
+  { unique: true }
+);
+
+// Create indexes for execution persistence
+await database.collection("executions").createIndex(
+  { id: 1 },
+  { unique: true }
+);
+
+await database.collection("executions").createIndex({
+  workflowId: 1,
+  status: 1,
+});
+
+// Create indexes for execution logs
+await database.collection("execution_logs").createIndex(
+  { executionId: 1, seq: 1 },
+  { unique: true }
+);
+
+console.log("Workflow and execution indexes ready");
 
     console.log("Time-Series collection ready");
 

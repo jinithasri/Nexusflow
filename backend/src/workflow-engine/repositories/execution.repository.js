@@ -1,17 +1,19 @@
+
 const { randomUUID } = require("crypto");
 const config = require("../config");
+const { getDatabase } = require("../../config/database");
 
-/**
- * In-memory execution store. Logs live in a separate map so execution records
- * stay small. Methods map 1:1 onto MongoDB operations ($push for appendLog,
- * $inc for incrementStats), so swapping in a real database is straightforward.
- */
-class InMemoryExecutionRepository {
-  #records = new Map();
-  #logs = new Map();
-  #seq = new Map();
+const EXECUTIONS_COLLECTION = "executions";
+const LOGS_COLLECTION = "execution_logs";
 
-  create(data) {
+const getExecutions = () =>
+  getDatabase().collection(EXECUTIONS_COLLECTION);
+
+const getLogsCollection = () =>
+  getDatabase().collection(LOGS_COLLECTION);
+
+class MongoExecutionRepository {
+  async create(data) {
     const record = {
       id: randomUUID(),
       createdAt: new Date().toISOString(),
@@ -20,6 +22,7 @@ class InMemoryExecutionRepository {
       error: null,
       result: {},
       lastOutcome: null,
+      logCount: 0,
       stats: {
         eventsMatched: 0,
         eventsInvalid: 0,
@@ -31,63 +34,126 @@ class InMemoryExecutionRepository {
       },
       ...data,
     };
-    this.#records.set(record.id, record);
-    this.#logs.set(record.id, []);
-    this.#seq.set(record.id, 0);
-    return this.findById(record.id);
+
+    await getExecutions().insertOne(record);
+    return structuredClone(record);
   }
 
-  findById(id) {
-    const record = this.#records.get(id);
-    if (!record) return undefined;
-    return { ...structuredClone(record), logCount: this.#seq.get(id) };
+  async findById(id) {
+    const record = await getExecutions().findOne({ id });
+    return record ? structuredClone(record) : undefined;
   }
 
-  // Newest first. filter = { workflowId?, status? }
-  findAll(filter = {}) {
-    return [...this.#records.values()]
-      .filter((r) => !filter.workflowId || r.workflowId === filter.workflowId)
-      .filter((r) => !filter.status || r.status === filter.status)
-      .map((r) => this.findById(r.id))
-      .reverse();
+  async findAll(filter = {}) {
+    const query = {};
+
+    if (filter.workflowId) query.workflowId = filter.workflowId;
+    if (filter.status) query.status = filter.status;
+
+    return getExecutions()
+      .find(query)
+      .sort({ createdAt: -1 })
+      .toArray();
   }
 
-  update(id, patch) {
-    const record = this.#records.get(id);
-    if (!record) return undefined;
-    Object.assign(record, structuredClone(patch));
+  async update(id, patch) {
+    const updateData = {};
+
+    for (const [key, value] of Object.entries(patch)) {
+      if (value !== undefined && key !== "id" && key !== "_id") {
+        updateData[key] = structuredClone(value);
+      }
+    }
+
+    if (!Object.keys(updateData).length) {
+      return this.findById(id);
+    }
+
+    const result = await getExecutions().updateOne(
+      { id },
+      { $set: updateData }
+    );
+
+    if (result.matchedCount === 0) return undefined;
+
     return this.findById(id);
   }
 
-  incrementStats(id, delta) {
-    const record = this.#records.get(id);
-    if (!record) return;
+  async incrementStats(id, delta) {
+    const increments = {};
+
     for (const [key, amount] of Object.entries(delta)) {
-      record.stats[key] = (record.stats[key] || 0) + amount;
+      increments[`stats.${key}`] = amount;
     }
+
+    if (!Object.keys(increments).length) return;
+
+    await getExecutions().updateOne(
+      { id },
+      { $inc: increments }
+    );
   }
 
-  appendLog(id, { level, message, meta }) {
-    const logs = this.#logs.get(id);
-    if (!logs) return;
-    const seq = this.#seq.get(id) + 1;
-    this.#seq.set(id, seq);
-    const entry = { seq, timestamp: new Date().toISOString(), level, message };
-    if (meta !== undefined) entry.meta = structuredClone(meta);
-    logs.push(entry);
-    if (logs.length > config.maxLogsPerExecution) logs.shift(); // cap memory use
+  async appendLog(id, { level, message, meta }) {
+    const record = await getExecutions().findOneAndUpdate(
+      { id },
+      { $inc: { logCount: 1 } },
+      {
+        returnDocument: "after",
+        includeResultMetadata: false,
+      }
+    );
+
+    if (!record) return undefined;
+
+    const entry = {
+      executionId: id,
+      seq: record.logCount,
+      timestamp: new Date().toISOString(),
+      level,
+      message,
+    };
+
+    if (meta !== undefined) {
+      entry.meta = structuredClone(meta);
+    }
+
+    await getLogsCollection().insertOne(entry);
+
+    const maxLogs = config.maxLogsPerExecution;
+
+    if (Number.isInteger(maxLogs) && maxLogs > 0) {
+      const oldestAllowed = record.logCount - maxLogs;
+
+      if (oldestAllowed > 0) {
+        await getLogsCollection().deleteMany({
+          executionId: id,
+          seq: { $lte: oldestAllowed },
+        });
+      }
+    }
+
+    return entry;
   }
 
-  getLogs(id) {
-    const logs = this.#logs.get(id);
-    return logs ? structuredClone(logs) : undefined;
+  async getLogs(id) {
+    const record = await this.findById(id);
+
+    if (!record) return undefined;
+
+    return getLogsCollection()
+      .find({ executionId: id })
+      .sort({ seq: 1 })
+      .toArray();
   }
 
-  clear() {
-    this.#records.clear();
-    this.#logs.clear();
-    this.#seq.clear();
+  async clear() {
+    await getExecutions().deleteMany({});
+    await getLogsCollection().deleteMany({});
   }
 }
 
-module.exports = { InMemoryExecutionRepository, executionRepository: new InMemoryExecutionRepository() };
+module.exports = {
+  MongoExecutionRepository,
+  executionRepository: new MongoExecutionRepository(),
+};

@@ -1,146 +1,374 @@
+
 const { EXECUTION_STATUS, TERMINAL_STATUSES } = require("../config/constants");
 const { compile } = require("../compiler/ruleCompiler");
 const { WorkflowEngine } = require("./workflowEngine");
 const { ActionHandler } = require("./actionHandler");
 const { eventBus: defaultBus } = require("../events/eventBus");
-const { executionRepository: defaultRepo } = require("../repositories/execution.repository");
-const { AppError, CompilationError, notFound, conflict } = require("../utils/errors");
+const {
+  executionRepository: defaultRepo,
+} = require("../repositories/execution.repository");
+const {
+  AppError,
+  CompilationError,
+  notFound,
+  conflict,
+} = require("../utils/errors");
 const logger = require("../utils/logger");
 
-/**
- * EXECUTION MANAGER: the registry of live executions.
- *   - creates the execution record, compiles, builds + starts an engine
- *   - tracks active engines in a Map so they can be stopped later
- *   - turns engine `hooks` into repository writes (status, logs, stats, result)
- */
 class ExecutionManager {
-  #active = new Map(); // executionId -> WorkflowEngine
+  #active = new Map();
+  #activeWorkflows = new Map();
+  #startingWorkflows = new Set();
+  #writeQueues = new Map();
+  #writeErrors = new Map();
 
-  constructor({ eventBus = defaultBus, executionRepository = defaultRepo, actionHandler = new ActionHandler() } = {}) {
+  constructor({
+    eventBus = defaultBus,
+    executionRepository = defaultRepo,
+    actionHandler = new ActionHandler(),
+  } = {}) {
     this.eventBus = eventBus;
     this.repo = executionRepository;
     this.actionHandler = actionHandler;
   }
 
-  // Compile (throws CompilationError -> HTTP 422 if invalid), then run.
-  start(workflow) {
-    const plan = compile(workflow);
+  // Serialize database writes for each execution.
+  #enqueue(id, operation) {
+    const previous = this.#writeQueues.get(id) || Promise.resolve();
 
-    // Fail fast: every action in the plan must have a registered handler. Otherwise each event
-    // would fail at runtime, one log line at a time, while the execution looked healthy.
-    const unhandled = Object.values(plan.nodes).filter((n) => n.kind === "action" && !this.actionHandler.has(n.config.action));
-    if (unhandled.length > 0) {
-      throw new CompilationError(
-        unhandled.map((n) => ({ code: "UNSUPPORTED_ACTION", message: `No handler is registered for action "${n.config.action}" (node "${n.id}")`, nodeId: n.id }))
+    const next = previous
+      .catch(() => {})
+      .then(operation);
+
+    this.#writeQueues.set(id, next);
+
+    next.catch((error) => {
+      this.#writeErrors.set(id, error);
+      logger.error(
+        `Execution persistence error (${id}): ${error.stack || error.message}`
+      );
+    });
+
+    return next;
+  }
+
+  async #flush(id) {
+    try {
+      await (this.#writeQueues.get(id) || Promise.resolve());
+    } catch (error) {
+      this.#writeErrors.delete(id);
+      throw new AppError(
+        500,
+        "EXECUTION_PERSISTENCE_FAILED",
+        error.message
       );
     }
 
-    // A second concurrent run of the same workflow would fire every action twice.
-    if (workflow.id && this.hasRunningForWorkflow(workflow.id)) {
-      throw conflict("WORKFLOW_ALREADY_RUNNING", `Workflow ${workflow.id} already has a running execution; stop it first`);
+    const error = this.#writeErrors.get(id);
+
+    if (error) {
+      this.#writeErrors.delete(id);
+      throw new AppError(
+        500,
+        "EXECUTION_PERSISTENCE_FAILED",
+        error.message
+      );
+    }
+  }
+
+  async flushAll() {
+    await Promise.all(
+      [...this.#writeQueues.keys()].map((id) => this.#flush(id))
+    );
+  }
+
+  // Start a workflow execution.
+  async start(workflow) {
+    const plan = compile(workflow);
+
+    const unhandled = Object.values(plan.nodes).filter(
+      (node) =>
+        node.kind === "action" &&
+        !this.actionHandler.has(node.config.action)
+    );
+
+    if (unhandled.length > 0) {
+      throw new CompilationError(
+        unhandled.map((node) => ({
+          code: "UNSUPPORTED_ACTION",
+          message: `No handler is registered for action "${node.config.action}" (node "${node.id}")`,
+          nodeId: node.id,
+        }))
+      );
     }
 
-    const record = this.repo.create({
-      workflowId: workflow.id,
-      workflowName: workflow.name,
-      status: EXECUTION_STATUS.CREATED,
-      statusHistory: [{ status: EXECUTION_STATUS.CREATED, at: new Date().toISOString() }],
-    });
-    const id = record.id;
-    this.#log(id, "info", `Execution created for workflow "${workflow.name}"`);
+    const workflowId = workflow.id;
 
-    this.#setStatus(id, EXECUTION_STATUS.COMPILED);
-    this.#log(id, "info", `Workflow compiled: ${plan.summary.triggers} trigger(s), ${plan.summary.conditions} condition(s), ${plan.summary.actions} action(s)`);
+    // Prevent simultaneous starts of the same workflow.
+    if (
+      workflowId &&
+      (this.hasRunningForWorkflow(workflowId) ||
+        this.#startingWorkflows.has(workflowId))
+    ) {
+      throw conflict(
+        "WORKFLOW_ALREADY_RUNNING",
+        `Workflow ${workflowId} already has a running or starting execution`
+      );
+    }
 
-    // Everything that can fail while wiring up and starting the engine sits inside the try, so a
-    // failure always ends in a FAILED record (never a record stuck in COMPILED) and no leaked engine.
+    if (workflowId) {
+      this.#startingWorkflows.add(workflowId);
+    }
+
+    let id;
+
     try {
+      const record = await this.repo.create({
+        workflowId,
+        workflowName: workflow.name,
+        status: EXECUTION_STATUS.CREATED,
+        statusHistory: [
+          {
+            status: EXECUTION_STATUS.CREATED,
+            at: new Date().toISOString(),
+          },
+        ],
+      });
+
+      id = record.id;
+
+      // Complete initial writes before starting the live engine.
+      await this.#log(
+        id,
+        "info",
+        `Execution created for workflow "${workflow.name}"`
+      );
+
+      await this.#setStatus(id, EXECUTION_STATUS.COMPILED);
+
+      await this.#log(
+        id,
+        "info",
+        `Workflow compiled: ${plan.summary.triggers} trigger(s), ${plan.summary.conditions} condition(s), ${plan.summary.actions} action(s)`
+      );
+
       const engine = new WorkflowEngine({
         executionId: id,
         plan,
         eventSource$: this.eventBus.events$,
         actionHandler: this.actionHandler,
         hooks: {
-          onStatus: (status, extra) => this.#onEngineStatus(id, status, extra),
-          onLog: (level, message, meta) => this.#log(id, level, message, meta),
-          onStats: (delta) => this.repo.incrementStats(id, delta),
-          onOutcome: (summary) => this.repo.update(id, { lastOutcome: summary }),
-          onResult: (patch) => this.repo.update(id, { result: { ...this.repo.findById(id).result, ...patch } }),
+          onStatus: (status, extra) =>
+            this.#onEngineStatus(id, status, extra),
+
+          onLog: (level, message, meta) =>
+            this.#log(id, level, message, meta),
+
+          onStats: (delta) =>
+            this.#enqueue(id, () =>
+              this.repo.incrementStats(id, delta)
+            ),
+
+          onOutcome: (summary) =>
+            this.#enqueue(id, () =>
+              this.repo.update(id, { lastOutcome: summary })
+            ),
+
+          onResult: (patch) =>
+            this.#enqueue(id, async () => {
+              const current = await this.repo.findById(id);
+              if (!current) return;
+
+              await this.repo.update(id, {
+                result: {
+                  ...current.result,
+                  ...patch,
+                },
+              });
+            }),
         },
       });
+
       this.#active.set(id, engine);
+
+      if (workflowId) {
+        this.#activeWorkflows.set(id, workflowId);
+      }
+
       engine.start();
+
+      await this.#flush(id);
+
+      return await this.repo.findById(id);
     } catch (error) {
-      this.#active.delete(id);
-      this.#onEngineStatus(id, EXECUTION_STATUS.FAILED, { error: error.message });
-      throw new AppError(500, "EXECUTION_START_FAILED", error.message);
+      if (id) {
+        this.#active.delete(id);
+        this.#activeWorkflows.delete(id);
+
+        this.#onEngineStatus(id, EXECUTION_STATUS.FAILED, {
+          error: error.message,
+        });
+
+        try {
+          await this.#flush(id);
+        } catch (persistenceError) {
+          logger.error(
+            `Could not persist failed execution ${id}: ${persistenceError.message}`
+          );
+        }
+      }
+
+      if (error instanceof AppError || error instanceof CompilationError) {
+        throw error;
+      }
+
+      throw new AppError(
+        500,
+        "EXECUTION_START_FAILED",
+        error.message
+      );
+    } finally {
+      if (workflowId) {
+        this.#startingWorkflows.delete(workflowId);
+      }
     }
-    return this.repo.findById(id);
   }
 
-  stop(id) {
-    const record = this.get(id);
+  // Stop a running execution.
+  async stop(id) {
+    const record = await this.get(id);
     const engine = this.#active.get(id);
+
     if (!engine || !engine.stop()) {
-      throw conflict("EXECUTION_NOT_RUNNING", `Execution is not running (current status: ${record.status})`);
+      throw conflict(
+        "EXECUTION_NOT_RUNNING",
+        `Execution is not running (current status: ${record.status})`
+      );
     }
-    return this.repo.findById(id);
+
+    await this.#flush(id);
+
+    return await this.repo.findById(id);
   }
 
-  get(id) {
-    const record = this.repo.findById(id);
-    if (!record) throw notFound("Execution", id);
+  // Get one execution.
+  async get(id) {
+    await this.#flush(id);
+
+    const record = await this.repo.findById(id);
+
+    if (!record) {
+      throw notFound("Execution", id);
+    }
+
     return record;
   }
 
-  list(filter) {
-    return this.repo.findAll(filter);
+  // List executions.
+  async list(filter) {
+    await this.flushAll();
+    return await this.repo.findAll(filter);
   }
 
-  getLogs(id, { level, limit } = {}) {
-    this.get(id); // 404 if unknown
-    let logs = this.repo.getLogs(id);
-    if (level) logs = logs.filter((l) => l.level === level);
-    if (limit) logs = logs.slice(-limit);
+  // Get execution logs.
+  async getLogs(id, { level, limit } = {}) {
+    await this.get(id);
+
+    let logs = await this.repo.getLogs(id);
+
+    if (level) {
+      logs = logs.filter((log) => log.level === level);
+    }
+
+    if (limit) {
+      logs = logs.slice(-limit);
+    }
+
     return logs;
   }
 
+  // Check live executions.
   hasRunningForWorkflow(workflowId) {
-    return this.repo.findAll({ workflowId, status: EXECUTION_STATUS.RUNNING }).length > 0;
+    for (const activeWorkflowId of this.#activeWorkflows.values()) {
+      if (activeWorkflowId === workflowId) {
+        return true;
+      }
+    }
+
+    return false;
   }
 
   get activeCount() {
     return this.#active.size;
   }
 
-  // Used on server shutdown and in tests.
-  stopAll() {
-    for (const engine of [...this.#active.values()]) engine.stop();
+  // Stop all engines during server shutdown.
+  async stopAll() {
+    for (const engine of [...this.#active.values()]) {
+      engine.stop();
+    }
+
+    await this.flushAll();
   }
 
   #onEngineStatus(id, status, { error } = {}) {
-    this.#setStatus(id, status, error);
     if (TERMINAL_STATUSES.includes(status)) {
-      this.#active.delete(id); // engine already released its subscription
-      this.#log(id, status === EXECUTION_STATUS.FAILED ? "error" : "info",
-        `Execution ${status}${error ? `: ${error}` : ""}`);
-      logger.info(`Execution ${id} -> ${status}`);
+      this.#active.delete(id);
+      this.#activeWorkflows.delete(id);
     }
+
+    this.#enqueue(id, async () => {
+      await this.#setStatus(id, status, error);
+
+      if (TERMINAL_STATUSES.includes(status)) {
+        await this.repo.appendLog(id, {
+          level:
+            status === EXECUTION_STATUS.FAILED ? "error" : "info",
+          message: `Execution ${status}${error ? `: ${error}` : ""}`,
+        });
+
+        logger.info(`Execution ${id} -> ${status}`);
+      }
+    });
   }
 
-  #setStatus(id, status, error) {
+  async #setStatus(id, status, error) {
     const now = new Date().toISOString();
-    const current = this.repo.findById(id);
-    const patch = { status, statusHistory: [...current.statusHistory, { status, at: now }] };
-    if (status === EXECUTION_STATUS.RUNNING) patch.startedAt = now;
-    if (TERMINAL_STATUSES.includes(status)) patch.endedAt = now;
-    if (error) patch.error = error;
-    this.repo.update(id, patch);
+    const current = await this.repo.findById(id);
+
+    if (!current) return;
+
+    const patch = {
+      status,
+      statusHistory: [
+        ...current.statusHistory,
+        { status, at: now },
+      ],
+    };
+
+    if (status === EXECUTION_STATUS.RUNNING) {
+      patch.startedAt = now;
+    }
+
+    if (TERMINAL_STATUSES.includes(status)) {
+      patch.endedAt = now;
+    }
+
+    if (error) {
+      patch.error = error;
+    }
+
+    await this.repo.update(id, patch);
   }
 
   #log(id, level, message, meta) {
-    this.repo.appendLog(id, { level, message, meta });
+    return this.#enqueue(id, () =>
+      this.repo.appendLog(id, { level, message, meta })
+    );
   }
 }
 
-module.exports = { ExecutionManager, executionManager: new ExecutionManager() };
+module.exports = {
+  ExecutionManager,
+  executionManager: new ExecutionManager(),
+};
