@@ -12,7 +12,10 @@ const executionRoutes = require("./workflow-engine/routes/execution.routes");
 const eventRoutes = require("./workflow-engine/routes/event.routes");
 
 const { executionManager } = require("./workflow-engine/engine/executionManager");
-
+const {
+  startDispatcher,
+  stopDispatcher,
+} = require("./workflow-engine/services/eventDispatcher.service");
 const {
   errorHandler,
   notFoundHandler,
@@ -53,6 +56,8 @@ async function startServer() {
 const recovery = await executionManager.recoverRunning();
 
 console.log("Execution recovery completed:", recovery);
+// Start durable event delivery after workflow recovery.
+await startDispatcher();
 
 server = app.listen(PORT, () => {
   console.log(`NexusFlow server running on http://localhost:${PORT}`);
@@ -83,8 +88,11 @@ async function shutdown() {
       });
     }
 
-    // Stop active workflow engines and flush pending MongoDB writes.
-    await executionManager.stopAll();
+    // Stop the event dispatcher before shutting down workflow engines.
+await stopDispatcher();
+
+// Stop active workflow engines and flush pending MongoDB writes.
+await executionManager.stopAll();
 
     // Close MongoDB only after execution persistence is complete.
     await closeDB();

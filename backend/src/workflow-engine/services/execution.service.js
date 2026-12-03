@@ -1,6 +1,6 @@
 
 const { executionManager } = require("../engine/executionManager");
-const { eventBus } = require("../events/eventBus");
+const { enqueueEvent } = require("./eventIngestion.service");
 const workflowService = require("./workflow.service");
 
 // Start execution
@@ -30,20 +30,9 @@ const getExecutionLogs = async (id, options) => {
 };
 
 // Publish incoming events without waiting for workflow processing.
-const publishEvent = ({ type, data, source }) => {
-  const event = {
-    type,
-    data,
-    source: source || "api",
-    timestamp: new Date().toISOString(),
-  };
-
-  eventBus.publish(event);
-
-  return {
-    event,
-    listeners: eventBus.subscriberCount,
-  };
+// Persist incoming events before acknowledging them.
+const publishEvent = async ({ type, data, source }) => {
+  return await enqueueEvent({ type, data, source });
 };
 
 module.exports = {
