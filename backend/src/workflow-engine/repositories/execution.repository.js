@@ -56,6 +56,12 @@ class MongoExecutionRepository {
       .toArray();
   }
 
+  async findRunning() {
+  return getExecutions()
+    .find({ status: "RUNNING" })
+    .sort({ createdAt: 1 })
+    .toArray();
+}
   async update(id, patch) {
     const updateData = {};
 

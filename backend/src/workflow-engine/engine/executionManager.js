@@ -14,7 +14,9 @@ const {
   conflict,
 } = require("../utils/errors");
 const logger = require("../utils/logger");
-
+const {
+  workflowRepository,
+} = require("../repositories/workflow.repository");
 class ExecutionManager {
   #active = new Map();
   #activeWorkflows = new Map();
@@ -310,6 +312,117 @@ class ExecutionManager {
 
     await this.flushAll();
   }
+
+  async recoverRunning() {
+  const executions = await this.repo.findRunning();
+
+  logger.info(`Found ${executions.length} running execution(s) to recover`);
+
+  const recovered = [];
+  const failed = [];
+
+  for (const execution of executions) {
+    const id = execution.id;
+
+    try {
+      // Prevent duplicate recovery.
+      if (this.#active.has(id)) continue;
+
+      // Retrieve the original workflow.
+      const workflow = await workflowRepository.findById(
+        execution.workflowId
+      );
+
+      if (!workflow) {
+        throw new Error(
+          `Workflow ${execution.workflowId} not found`
+        );
+      }
+
+      // Recompile the saved workflow.
+      const plan = compile(workflow);
+
+      // Verify that all actions still have registered handlers.
+      const unhandled = Object.values(plan.nodes).filter(
+        (node) =>
+          node.kind === "action" &&
+          !this.actionHandler.has(node.config.action)
+      );
+
+      if (unhandled.length > 0) {
+        throw new Error(
+          `Unsupported action(s): ${unhandled
+            .map((node) => node.config.action)
+            .join(", ")}`
+        );
+      }
+
+      // Rebuild the engine using the EXISTING execution ID.
+      const engine = new WorkflowEngine({
+        executionId: id,
+        plan,
+        eventSource$: this.eventBus.events$,
+        actionHandler: this.actionHandler,
+        hooks: {
+          onStatus: (status, extra) =>
+            this.#onEngineStatus(id, status, extra),
+
+          onLog: (level, message, meta) =>
+            this.#log(id, level, message, meta),
+
+          onStats: (delta) =>
+            this.#enqueue(id, () =>
+              this.repo.incrementStats(id, delta)
+            ),
+
+          onOutcome: (summary) =>
+            this.#enqueue(id, () =>
+              this.repo.update(id, { lastOutcome: summary })
+            ),
+
+          onResult: (patch) =>
+            this.#enqueue(id, async () => {
+              const current = await this.repo.findById(id);
+              if (!current) return;
+
+              await this.repo.update(id, {
+                result: { ...current.result, ...patch },
+              });
+            }),
+        },
+      });
+
+      this.#active.set(id, engine);
+      this.#activeWorkflows.set(id, execution.workflowId);
+
+      engine.start();
+
+      await this.#flush(id);
+
+      recovered.push(id);
+
+      logger.info(`Recovered execution ${id}`);
+    } catch (error) {
+      failed.push(id);
+
+      logger.error(
+        `Could not recover execution ${id}: ${error.message}`
+      );
+
+      this.#onEngineStatus(id, EXECUTION_STATUS.FAILED, {
+        error: `Recovery failed: ${error.message}`,
+      });
+
+      await this.#flush(id);
+    }
+  }
+
+  return {
+    found: executions.length,
+    recovered,
+    failed,
+  };
+}
 
   #onEngineStatus(id, status, { error } = {}) {
     if (TERMINAL_STATUSES.includes(status)) {

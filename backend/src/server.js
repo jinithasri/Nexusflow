@@ -49,9 +49,14 @@ async function startServer() {
   try {
     await connectDB();
 
-    server = app.listen(PORT, () => {
-      console.log(`NexusFlow server running on http://localhost:${PORT}`);
-    });
+// Restore previously running workflow executions.
+const recovery = await executionManager.recoverRunning();
+
+console.log("Execution recovery completed:", recovery);
+
+server = app.listen(PORT, () => {
+  console.log(`NexusFlow server running on http://localhost:${PORT}`);
+});
   } catch (error) {
     console.error("Server startup failed:", error.message);
     await closeDB().catch(() => {});
