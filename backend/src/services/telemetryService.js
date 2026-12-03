@@ -189,6 +189,7 @@ async function getLatestDevices() {
 }
 
 module.exports = {
+  validateTelemetry,
   insertTelemetry,
   insertManyTelemetry,
   getTelemetryByDevice,
