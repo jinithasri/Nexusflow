@@ -83,3 +83,39 @@ Final review	Dynamic rule engine on high-velocity data	No-code visual programmin
 License
 
 For academic purposes.
+
+
+
+## Database Testing
+
+The backend includes independent unit tests and MongoDB integration tests for telemetry and device APIs.
+
+### Available Test Scripts
+
+1. **testDeviceStatus.js**
+   - Tests online/offline status calculation.
+   - Tests configurable thresholds and invalid timestamps.
+
+2. **testTelemetryValidation.js**
+   - Tests telemetry input validation.
+   - Runs independently without MongoDB.
+
+3. **testTelemetry.js**
+   - Tests telemetry insertion, batch operations, device retrieval, and time-range queries.
+
+4. **testDevices.js**
+   - Tests the Devices API against actual MongoDB telemetry data.
+   - Verifies latest readings and online/offline status.
+
+### Run Tests
+
+Execute these commands from the backend directory:
+
+```bash
+node src/scripts/testDeviceStatus.js
+node src/scripts/testTelemetryValidation.js
+node src/scripts/testTelemetry.js
+node src/scripts/testDevices.js
+```
+
+**Note:** MongoDB integration tests require a valid database connection. The Devices API integration test also requires the backend server to be running on port 5000.
