@@ -1,16 +1,15 @@
+
 const { randomUUID } = require("crypto");
+const { getDatabase } = require("../../config/database");
 
-/**
- * In-memory workflow store. This is the "agreed interface" for the database:
- * Rithesh can provide a MongoDB class with the SAME method names and nothing
- * else in the backend has to change.
- *
- *   create(data) / findAll() / findById(id) / update(id, patch) / delete(id)
- */
-class InMemoryWorkflowRepository {
-  #items = new Map();
+const COLLECTION_NAME = "workflows";
 
-  create(data) {
+const getCollection = () => {
+  return getDatabase().collection(COLLECTION_NAME);
+};
+
+class MongoWorkflowRepository {
+  async create(data) {
     const workflow = {
       id: randomUUID(),
       name: data.name,
@@ -18,34 +17,59 @@ class InMemoryWorkflowRepository {
       edges: data.edges,
       createdAt: new Date().toISOString(),
     };
-    this.#items.set(workflow.id, workflow);
-    return structuredClone(workflow);
+
+    await getCollection().insertOne(workflow);
+
+    return workflow;
   }
 
-  findAll() {
-    return [...this.#items.values()].map((w) => structuredClone(w));
+  async findAll() {
+    return getCollection()
+      .find({})
+      .sort({ createdAt: -1 })
+      .toArray();
   }
 
-  findById(id) {
-    const found = this.#items.get(id);
-    return found ? structuredClone(found) : undefined;
+  async findById(id) {
+    return getCollection().findOne({ id });
   }
 
-  update(id, patch) {
-    const current = this.#items.get(id);
-    if (!current) return undefined;
-    const updated = { ...current, ...patch, id: current.id, createdAt: current.createdAt };
-    this.#items.set(id, updated);
-    return structuredClone(updated);
+  async update(id, patch) {
+    const updateData = {};
+
+    for (const [key, value] of Object.entries(patch)) {
+      if (value !== undefined && key !== "id" && key !== "createdAt") {
+        updateData[key] = value;
+      }
+    }
+
+    if (Object.keys(updateData).length === 0) {
+      return this.findById(id);
+    }
+
+    const result = await getCollection().updateOne(
+      { id },
+      { $set: updateData }
+    );
+
+    if (result.matchedCount === 0) {
+      return undefined;
+    }
+
+    return this.findById(id);
   }
 
-  delete(id) {
-    return this.#items.delete(id);
+  async delete(id) {
+    const result = await getCollection().deleteOne({ id });
+    return result.deletedCount > 0;
   }
 
-  clear() {
-    this.#items.clear();
+  async clear() {
+    await getCollection().deleteMany({});
   }
 }
 
-module.exports = { InMemoryWorkflowRepository, workflowRepository: new InMemoryWorkflowRepository() };
+module.exports = {
+  MongoWorkflowRepository,
+  workflowRepository: new MongoWorkflowRepository(),
+};
