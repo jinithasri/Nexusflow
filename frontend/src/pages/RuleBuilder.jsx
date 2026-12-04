@@ -6,16 +6,24 @@ import {
   MiniMap,
   addEdge,
   useNodesState,
-  useEdgesState
+  useEdgesState,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import RuleNode from "../components/RuleNode";
+import WorkflowExecutionPanel from "../components/WorkflowExecutionPanel";
+import {
+  saveWorkflow,
+  compileWorkflow,
+  startExecution,
+  stopExecution,
+  publishSensorEvent,
+} from "../services/api";
 
 const SENSOR_DEFAULTS = {
   Temperature: { unit: "°C", threshold: 75, sample: 82 },
   Humidity: { unit: "%", threshold: 80, sample: 65 },
   Pressure: { unit: "bar", threshold: 10, sample: 11.4 },
-  Vibration: { unit: "mm/s", threshold: 6, sample: 7.2 }
+  Vibration: { unit: "mm/s", threshold: 6, sample: 7.2 },
 };
 
 const PRESETS = {
@@ -33,8 +41,8 @@ const PRESETS = {
           threshold: 75,
           unit: "°C",
           severity: "warning",
-          enabled: true
-        }
+          enabled: true,
+        },
       },
       {
         id: "rule-2",
@@ -47,8 +55,8 @@ const PRESETS = {
           threshold: 90,
           unit: "°C",
           severity: "critical",
-          enabled: true
-        }
+          enabled: true,
+        },
       },
       {
         id: "rule-3",
@@ -61,14 +69,14 @@ const PRESETS = {
           threshold: 10,
           unit: "bar",
           severity: "critical",
-          enabled: true
-        }
-      }
+          enabled: true,
+        },
+      },
     ],
     edges: [
       { id: "e1-2", source: "rule-1", target: "rule-2" },
-      { id: "e2-3", source: "rule-2", target: "rule-3" }
-    ]
+      { id: "e2-3", source: "rule-2", target: "rule-3" },
+    ],
   },
   motor: {
     name: "Motor Vibration & Humidity Guard",
@@ -84,8 +92,8 @@ const PRESETS = {
           threshold: 6,
           unit: "mm/s",
           severity: "critical",
-          enabled: true
-        }
+          enabled: true,
+        },
       },
       {
         id: "rule-m2",
@@ -98,12 +106,12 @@ const PRESETS = {
           threshold: 75,
           unit: "%",
           severity: "warning",
-          enabled: true
-        }
-      }
+          enabled: true,
+        },
+      },
     ],
-    edges: [{ id: "em1-2", source: "rule-m1", target: "rule-m2" }]
-  }
+    edges: [{ id: "em1-2", source: "rule-m1", target: "rule-m2" }],
+  },
 };
 
 function evaluateCondition(reading, operator, threshold) {
@@ -118,9 +126,63 @@ function evaluateCondition(reading, operator, threshold) {
       return reading <= threshold;
     case "==":
       return reading === threshold;
+    case "!=":
+      return reading !== threshold;
     default:
       return false;
   }
+}
+
+function toBackendWorkflowPayload(name, canvasNodes) {
+  const activeNodes = canvasNodes.filter((n) => n.data.enabled);
+  const targetNodes = activeNodes.length > 0 ? activeNodes : canvasNodes;
+
+  const backendNodes = [
+    {
+      id: "trigger-1",
+      type: "trigger",
+      data: { event: "sensor_data", label: "IoT Sensor Stream" },
+    },
+  ];
+  const backendEdges = [];
+  let prevId = "trigger-1";
+
+  targetNodes.forEach((node, idx) => {
+    const condId = `cond-${idx + 1}`;
+    backendNodes.push({
+      id: condId,
+      type: "condition",
+      data: {
+        field: node.data.sensor.toLowerCase(),
+        operator: node.data.operator,
+        value: Number(node.data.threshold),
+        label: node.data.title,
+      },
+    });
+    backendEdges.push({
+      id: `edge-${prevId}-${condId}`,
+      source: prevId,
+      target: condId,
+    });
+    prevId = condId;
+  });
+
+  backendNodes.push({
+    id: "action-1",
+    type: "action",
+    data: {
+      action: "send_alert",
+      label: "Dispatch IoT Alert",
+      params: { workflowName: name, severity: targetNodes[0]?.data?.severity || "warning" },
+    },
+  });
+  backendEdges.push({
+    id: `edge-${prevId}-action-1`,
+    source: prevId,
+    target: "action-1",
+  });
+
+  return { name, nodes: backendNodes, edges: backendEdges };
 }
 
 export default function RuleBuilder() {
@@ -135,8 +197,19 @@ export default function RuleBuilder() {
   const [simValue, setSimValue] = useState(82);
   const [simActive, setSimActive] = useState(true);
 
+  const [savedWorkflowId, setSavedWorkflowId] = useState(null);
+  const [executionId, setExecutionId] = useState(null);
+  const [execStatus, setExecStatus] = useState("pending");
+  const [execLogs, setExecLogs] = useState([]);
+  const [busy, setBusy] = useState(false);
+
   const nodeTypes = useMemo(() => ({ ruleNode: RuleNode }), []);
   const selectedNode = nodes.find((n) => n.id === selectedNodeId);
+
+  const appendLog = (message, level = "info") => {
+    const timestamp = new Date().toLocaleTimeString([], { hour12: false });
+    setExecLogs((prev) => [{ timestamp, level, message }, ...prev].slice(0, 30));
+  };
 
   const triggeredNodes = useMemo(() => {
     if (!simActive) return [];
@@ -166,9 +239,9 @@ export default function RuleBuilder() {
             ? {
                 stroke: "#ef4444",
                 strokeWidth: 3.5,
-                filter: "drop-shadow(0 0 6px rgba(239, 68, 68, 0.75))"
+                filter: "drop-shadow(0 0 6px rgba(239, 68, 68, 0.75))",
               }
-            : { stroke: "#2563eb", strokeWidth: 2 }
+            : { stroke: "#2563eb", strokeWidth: 2 },
         };
       }),
     [edges, simActive, triggeredIds]
@@ -185,6 +258,7 @@ export default function RuleBuilder() {
     setNodes(preset.nodes);
     setEdges(preset.edges);
     setSelectedNodeId(preset.nodes[0]?.id || null);
+    setSavedWorkflowId(null);
   };
 
   const addRuleNode = () => {
@@ -195,7 +269,7 @@ export default function RuleBuilder() {
       type: "ruleNode",
       position: {
         x: 90 + (nextIndex % 3) * 290,
-        y: 260 + Math.floor(nextIndex / 3) * 150
+        y: 260 + Math.floor(nextIndex / 3) * 150,
       },
       data: {
         title: `Sensor Rule ${nextIndex}`,
@@ -204,8 +278,8 @@ export default function RuleBuilder() {
         threshold: 10,
         unit: "bar",
         severity: "warning",
-        enabled: true
-      }
+        enabled: true,
+      },
     };
     setNodes((nds) => [...nds, newNode]);
     setSelectedNodeId(newId);
@@ -234,19 +308,92 @@ export default function RuleBuilder() {
     );
   };
 
-  const workflowPayload = {
-    name: workflowName,
-    nodes: nodes.map(({ id, type, position, data }) => ({
-      id,
-      type,
-      position,
-      data
-    })),
-    edges: edges.map(({ id, source, target }) => ({ id, source, target }))
+  const backendPayload = useMemo(
+    () => toBackendWorkflowPayload(workflowName, nodes),
+    [workflowName, nodes]
+  );
+
+  const ensureSavedWorkflow = async () => {
+    if (savedWorkflowId) return savedWorkflowId;
+    const res = await saveWorkflow(backendPayload);
+    const id = res?.data?.id || res?.id;
+    setSavedWorkflowId(id);
+    appendLog(`Workflow saved to MongoDB (id: ${id})`);
+    return id;
+  };
+
+  const handleCompile = async () => {
+    setBusy(true);
+    try {
+      const id = await ensureSavedWorkflow();
+      const res = await compileWorkflow(id);
+      const order = res?.data?.executionOrder?.join(" -> ") || "compiled";
+      setExecStatus("success");
+      appendLog(`RxJS pipeline compiled: ${order}`);
+    } catch (err) {
+      setExecStatus("failed");
+      appendLog(`Compile failed (backend offline or invalid): ${err.message}`, "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleExecute = async () => {
+    setBusy(true);
+    try {
+      const id = await ensureSavedWorkflow();
+      const res = await startExecution(id);
+      const execId = res?.data?.id || res?.id;
+      setExecutionId(execId);
+      setExecStatus("running");
+      appendLog(`Live RxJS execution started (executionId: ${execId})`);
+    } catch (err) {
+      setExecStatus("failed");
+      appendLog(`Execution start failed: ${err.message}`, "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleStop = async () => {
+    if (!executionId) {
+      setExecStatus("stopped");
+      appendLog("Execution stopped locally.", "warn");
+      return;
+    }
+    setBusy(true);
+    try {
+      await stopExecution(executionId);
+      setExecStatus("stopped");
+      appendLog(`Execution ${executionId} stopped cleanly.`, "warn");
+      setExecutionId(null);
+    } catch (err) {
+      appendLog(`Stop failed: ${err.message}`, "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDispatchLiveEvent = async () => {
+    setBusy(true);
+    try {
+      const payload = {
+        type: "sensor_data",
+        data: { [simSensor.toLowerCase()]: Number(simValue) },
+      };
+      await publishSensorEvent(payload);
+      appendLog(
+        `Event ingested via /api/events: ${simSensor} = ${simValue} ${SENSOR_DEFAULTS[simSensor].unit}`
+      );
+    } catch (err) {
+      appendLog(`Live /api/events dispatch failed: ${err.message}`, "error");
+    } finally {
+      setBusy(false);
+    }
   };
 
   const copyWorkflowJson = () => {
-    navigator.clipboard?.writeText(JSON.stringify(workflowPayload, null, 2));
+    navigator.clipboard?.writeText(JSON.stringify(backendPayload, null, 2));
     setCopied(true);
     setTimeout(() => setCopied(false), 1800);
   };
@@ -326,7 +473,7 @@ export default function RuleBuilder() {
           gap: 18px;
         }
         .nf-canvas {
-          height: 540px;
+          height: 500px;
           background: #ffffff;
           border: 1px solid #cbd5e1;
           border-radius: 14px;
@@ -359,15 +506,15 @@ export default function RuleBuilder() {
           border-radius: 8px;
           font-size: 13px;
         }
-        .nf-json-wrap { padding: 0 26px 26px; }
+        .nf-bottom { padding: 0 26px 26px; }
         .nf-json {
+          margin-top: 16px;
           background: #0f172a;
           color: #38bdf8;
           padding: 16px;
           border-radius: 12px;
           font-size: 12px;
           overflow-x: auto;
-          margin: 0;
         }
         @media (max-width: 920px) {
           .nf-body { grid-template-columns: 1fr; }
@@ -377,7 +524,7 @@ export default function RuleBuilder() {
       <header className="nf-topbar">
         <div>
           <h1>NexusFlow Visual Rule Engine</h1>
-          <p>Drag, connect, simulate, and export IoT automation pipelines</p>
+          <p>Drag, connect, compile to RxJS, and dispatch live events via /api/events</p>
         </div>
         <div className="nf-actions">
           <button className="nf-btn" onClick={() => loadPreset("turbine")}>
@@ -432,6 +579,13 @@ export default function RuleBuilder() {
             />
             Active
           </label>
+          <button
+            className="nf-btn nf-btn-primary"
+            disabled={busy}
+            onClick={handleDispatchLiveEvent}
+          >
+            Send Live Event (/api/events)
+          </button>
         </div>
 
         <span
@@ -473,7 +627,10 @@ export default function RuleBuilder() {
             <input
               type="text"
               value={workflowName}
-              onChange={(e) => setWorkflowName(e.target.value)}
+              onChange={(e) => {
+                setWorkflowName(e.target.value);
+                setSavedWorkflowId(null);
+              }}
             />
           </div>
 
@@ -513,6 +670,7 @@ export default function RuleBuilder() {
                   <option value="<">&lt;</option>
                   <option value="<=">&lt;=</option>
                   <option value="==">==</option>
+                  <option value="!=">!=</option>
                 </select>
               </div>
 
@@ -564,13 +722,23 @@ export default function RuleBuilder() {
         </aside>
       </div>
 
-      {showJson && (
-        <section className="nf-json-wrap">
+      <section className="nf-bottom">
+        <WorkflowExecutionPanel
+          workflowName={workflowName}
+          status={execStatus}
+          logs={execLogs}
+          disabled={busy}
+          onCompile={handleCompile}
+          onExecute={handleExecute}
+          onStop={handleStop}
+        />
+
+        {showJson && (
           <pre className="nf-json">
-            {JSON.stringify(workflowPayload, null, 2)}
+            {JSON.stringify(backendPayload, null, 2)}
           </pre>
-        </section>
-      )}
+        )}
+      </section>
     </main>
   );
 }
