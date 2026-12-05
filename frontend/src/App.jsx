@@ -1,27 +1,87 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import Dashboard from "./pages/Dashboard";
 import RuleBuilder from "./pages/RuleBuilder";
 import Alerts from "./pages/Alerts";
 import TelemetryChart from "./components/TelemetryChart";
 import DeviceCard from "./components/DeviceCard";
-import { checkBackendHealth } from "./services/api";
+import DeviceFilterBar from "./components/DeviceFilterBar";
+import DeviceRegistrationModal from "./components/DeviceRegistrationModal";
+import { checkBackendHealth, sendTelemetry } from "./services/api";
 
-const FEATURED_DEVICES = [
-  { name: "Turbine Sensor A1", deviceId: "turbine-001", type: "Temperature", value: 82.4, unit: "°C", status: "online" },
-  { name: "Storage Humidity B2", deviceId: "storage-002", type: "Humidity", value: 64.0, unit: "%", status: "online" },
-  { name: "Pipeline Pressure C3", deviceId: "pipeline-003", type: "Pressure", value: 8.2, unit: "bar", status: "offline" },
-  { name: "Motor Vibration D4", deviceId: "motor-004", type: "Vibration", value: 5.6, unit: "mm/s", status: "online" },
+const INITIAL_DEVICES = [
+  { name: "Turbine Sensor A1", deviceId: "turbine-001", type: "Temperature", value: 82.4, unit: "°C", status: "online", location: "Production Floor" },
+  { name: "Storage Humidity B2", deviceId: "storage-002", type: "Humidity", value: 64.0, unit: "%", status: "online", location: "Storage Room" },
+  { name: "Pipeline Pressure C3", deviceId: "pipeline-003", type: "Pressure", value: 8.2, unit: "bar", status: "offline", location: "Pipeline Unit" },
+  { name: "Motor Vibration D4", deviceId: "motor-004", type: "Vibration", value: 5.6, unit: "mm/s", status: "online", location: "Motor Section" },
 ];
+
+const UNIT_BY_TYPE = {
+  Temperature: "°C",
+  Humidity: "%",
+  Pressure: "bar",
+  Vibration: "mm/s",
+};
 
 export default function App() {
   const [activeTab, setActiveTab] = useState("dashboard");
   const [apiOnline, setApiOnline] = useState(false);
+
+  const [devices, setDevices] = useState(INITIAL_DEVICES);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [selectedType, setSelectedType] = useState("All");
+  const [selectedStatus, setSelectedStatus] = useState("All");
+  const [isRegisterOpen, setIsRegisterOpen] = useState(false);
 
   useEffect(() => {
     checkBackendHealth()
       .then(() => setApiOnline(true))
       .catch(() => setApiOnline(false));
   }, []);
+
+  const filteredDevices = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return devices.filter((dev) => {
+      const matchesQuery =
+        !q ||
+        dev.deviceId.toLowerCase().includes(q) ||
+        dev.name.toLowerCase().includes(q) ||
+        (dev.location || "").toLowerCase().includes(q);
+      const matchesType = selectedType === "All" || dev.type === selectedType;
+      const matchesStatus =
+        selectedStatus === "All" ||
+        dev.status.toLowerCase() === selectedStatus.toLowerCase();
+      return matchesQuery && matchesType && matchesStatus;
+    });
+  }, [devices, searchQuery, selectedType, selectedStatus]);
+
+  const handleRegisterDevice = async (newDevice) => {
+    const unit = UNIT_BY_TYPE[newDevice.deviceType] || "";
+    const defaultValue = newDevice.deviceType === "Temperature" ? 28.5 : 50.0;
+    const cardItem = {
+      name: newDevice.deviceName,
+      deviceId: newDevice.deviceId,
+      type: newDevice.deviceType,
+      value: defaultValue,
+      unit,
+      status: newDevice.status,
+      location: newDevice.location,
+    };
+
+    setDevices((prev) => [cardItem, ...prev]);
+
+    if (apiOnline) {
+      try {
+        await sendTelemetry({
+          deviceId: cardItem.deviceId,
+          sensorType: cardItem.type,
+          value: cardItem.value,
+          unit: cardItem.unit,
+        });
+      } catch {
+        // Keep device visible in UI even if backend telemetry call fails
+      }
+    }
+  };
 
   return (
     <div style={{ minHeight: "100vh", background: "#f4f6fa", fontFamily: '"Segoe UI", Arial, sans-serif' }}>
@@ -84,21 +144,38 @@ export default function App() {
           <section style={{ padding: "0 32px 28px" }}>
             <TelemetryChart initialSensor="temperature" />
           </section>
-          <section style={{
-            padding: "0 32px 36px",
-            display: "grid",
-            gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))",
-            gap: 16,
-          }}>
-            {FEATURED_DEVICES.map((dev) => (
-              <DeviceCard key={dev.deviceId} {...dev} />
-            ))}
+          <section style={{ padding: "0 32px 36px" }}>
+            <DeviceFilterBar
+              searchQuery={searchQuery}
+              onSearchChange={setSearchQuery}
+              selectedType={selectedType}
+              onTypeChange={setSelectedType}
+              selectedStatus={selectedStatus}
+              onStatusChange={setSelectedStatus}
+              totalMatched={filteredDevices.length}
+              onOpenRegister={() => setIsRegisterOpen(true)}
+            />
+            <div style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))",
+              gap: 16,
+            }}>
+              {filteredDevices.map((dev) => (
+                <DeviceCard key={dev.deviceId} {...dev} />
+              ))}
+            </div>
           </section>
         </div>
       )}
 
       {activeTab === "rules" && <RuleBuilder />}
       {activeTab === "alerts" && <Alerts />}
+
+      <DeviceRegistrationModal
+        isOpen={isRegisterOpen}
+        onClose={() => setIsRegisterOpen(false)}
+        onRegister={handleRegisterDevice}
+      />
     </div>
   );
 }
