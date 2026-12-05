@@ -1,4 +1,3 @@
-
 const express = require("express");
 const cors = require("cors");
 require("dotenv").config();
@@ -7,14 +6,39 @@ const { connectDB, closeDB } = require("./config/database");
 const telemetryRoutes = require("./routes/telemetryRoutes");
 const devicesRoutes = require("./routes/devicesRoutes");
 
+const workflowRoutes = require("./workflow-engine/routes/workflow.routes");
+const executionRoutes = require("./workflow-engine/routes/execution.routes");
+const eventRoutes = require("./workflow-engine/routes/event.routes");
+
+const {
+  executionManager,
+} = require("./workflow-engine/engine/executionManager");
+
+const {
+  startDispatcher,
+  stopDispatcher,
+} = require("./workflow-engine/services/eventDispatcher.service");
+
+const {
+  errorHandler,
+  notFoundHandler,
+} = require("./workflow-engine/middleware/errorHandler");
+
 const app = express();
 const PORT = process.env.PORT || 5000;
+
+let server;
+let isShuttingDown = false;
 
 app.use(cors());
 app.use(express.json());
 
 app.use("/api/telemetry", telemetryRoutes);
 app.use("/api/devices", devicesRoutes);
+
+app.use("/api/workflows", workflowRoutes);
+app.use("/api/executions", executionRoutes);
+app.use("/api/events", eventRoutes);
 
 app.get("/", (req, res) => {
   res.json({
@@ -24,26 +48,57 @@ app.get("/", (req, res) => {
   });
 });
 
+app.use(notFoundHandler);
+app.use(errorHandler);
+
 async function startServer() {
   try {
     await connectDB();
 
-    app.listen(PORT, () => {
+    const recovery = await executionManager.recoverRunning();
+    console.log("Execution recovery completed:", recovery);
+
+    await startDispatcher();
+
+    server = app.listen(PORT, () => {
       console.log(`NexusFlow server running on http://localhost:${PORT}`);
     });
   } catch (error) {
     console.error("Server startup failed:", error.message);
+    await closeDB().catch(() => {});
     process.exit(1);
   }
 }
 
-startServer();
-
 async function shutdown() {
+  if (isShuttingDown) return;
+
+  isShuttingDown = true;
   console.log("Shutting down NexusFlow...");
-  await closeDB();
-  process.exit(0);
+
+  try {
+    if (server) {
+      await new Promise((resolve, reject) => {
+        server.close((error) => {
+          if (error) reject(error);
+          else resolve();
+        });
+      });
+    }
+
+    await stopDispatcher();
+    await executionManager.stopAll();
+    await closeDB();
+
+    console.log("NexusFlow shutdown completed.");
+    process.exit(0);
+  } catch (error) {
+    console.error("Shutdown failed:", error);
+    process.exit(1);
+  }
 }
 
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
+
+startServer();

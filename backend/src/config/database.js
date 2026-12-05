@@ -16,6 +16,7 @@ const COLLECTION_NAME = "telemetry";
 let client;
 let database;
 let telemetryCollection;
+let eventInboxCollection;
 
 async function connectDB() {
   if (!uri) {
@@ -58,6 +59,54 @@ async function connectDB() {
     }
 
     telemetryCollection = database.collection(COLLECTION_NAME);
+    // Initialize durable event inbox.
+eventInboxCollection = database.collection("event_inbox");
+
+// Prevent duplicate event IDs.
+await eventInboxCollection.createIndex(
+  { eventId: 1 },
+  { unique: true }
+);
+
+// Efficiently find pending events ready for delivery.
+await eventInboxCollection.createIndex({
+  status: 1,
+  nextAttemptAt: 1,
+  createdAt: 1,
+});
+
+// Recover events abandoned during a backend crash.
+await eventInboxCollection.createIndex({
+  status: 1,
+  lockedAt: 1,
+});
+
+console.log("Durable event inbox indexes ready");
+
+    // Create indexes for workflow persistence
+await database.collection("workflows").createIndex(
+  { id: 1 },
+  { unique: true }
+);
+
+// Create indexes for execution persistence
+await database.collection("executions").createIndex(
+  { id: 1 },
+  { unique: true }
+);
+
+await database.collection("executions").createIndex({
+  workflowId: 1,
+  status: 1,
+});
+
+// Create indexes for execution logs
+await database.collection("execution_logs").createIndex(
+  { executionId: 1, seq: 1 },
+  { unique: true }
+);
+
+console.log("Workflow and execution indexes ready");
 
     console.log("Time-Series collection ready");
 
@@ -72,6 +121,7 @@ async function connectDB() {
     client = null;
     database = null;
     telemetryCollection = null;
+    eventInboxCollection = null;
 
     throw error;
   }
@@ -93,12 +143,21 @@ function getTelemetryCollection() {
   return telemetryCollection;
 }
 
+function getEventInboxCollection() {
+  if (!eventInboxCollection) {
+    throw new Error("Event inbox collection is not ready");
+  }
+
+  return eventInboxCollection;
+}
+
 async function closeDB() {
   if (client) {
     await client.close();
     client = null;
     database = null;
     telemetryCollection = null;
+    eventInboxCollection = null;
 
     console.log("MongoDB connection closed");
   }
@@ -108,5 +167,6 @@ module.exports = {
   connectDB,
   getDatabase,
   getTelemetryCollection,
+  getEventInboxCollection,
   closeDB,
 };
