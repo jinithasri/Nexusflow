@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Chart as ChartJS,
   CategoryScale,
@@ -8,9 +8,10 @@ import {
   Title,
   Tooltip,
   Legend,
-  Filler
+  Filler,
 } from "chart.js";
 import { Line } from "react-chartjs-2";
+import { getDeviceTelemetry, sendTelemetry } from "../services/api";
 
 ChartJS.register(
   CategoryScale,
@@ -31,7 +32,7 @@ const SENSOR_CONFIG = {
     base: 72,
     threshold: 80,
     color: "#2563eb",
-    fill: "rgba(37, 99, 235, 0.12)"
+    fill: "rgba(37, 99, 235, 0.12)",
   },
   humidity: {
     label: "Humidity",
@@ -40,7 +41,7 @@ const SENSOR_CONFIG = {
     base: 62,
     threshold: 75,
     color: "#0891b2",
-    fill: "rgba(8, 145, 178, 0.12)"
+    fill: "rgba(8, 145, 178, 0.12)",
   },
   pressure: {
     label: "Pressure",
@@ -49,7 +50,7 @@ const SENSOR_CONFIG = {
     base: 8.5,
     threshold: 10.5,
     color: "#7c3aed",
-    fill: "rgba(124, 58, 237, 0.12)"
+    fill: "rgba(124, 58, 237, 0.12)",
   },
   vibration: {
     label: "Vibration",
@@ -58,18 +59,25 @@ const SENSOR_CONFIG = {
     base: 4.8,
     threshold: 6.5,
     color: "#d97706",
-    fill: "rgba(217, 119, 6, 0.12)"
-  }
+    fill: "rgba(217, 119, 6, 0.12)",
+  },
 };
+
+function formatTime(dateInput) {
+  return new Date(dateInput).toLocaleTimeString([], {
+    hour12: false,
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
 
 function createInitialSeries(base) {
   const now = Date.now();
   return Array.from({ length: 12 }, (_, idx) => {
-    const time = new Date(now - (11 - idx) * 2000);
     const jitter = Number(((Math.random() - 0.5) * 3).toFixed(1));
     return {
-      time: time.toLocaleTimeString([], { hour12: false, minute: "2-digit", second: "2-digit" }),
-      value: Number((base + jitter).toFixed(1))
+      time: formatTime(now - (11 - idx) * 2000),
+      value: Number((base + jitter).toFixed(1)),
     };
   });
 }
@@ -77,53 +85,93 @@ function createInitialSeries(base) {
 export default function TelemetryChart({ initialSensor = "temperature" }) {
   const [sensorType, setSensorType] = useState(initialSensor);
   const [isStreaming, setIsStreaming] = useState(true);
+  const [dataSource, setDataSource] = useState("simulated");
+  const [loading, setLoading] = useState(false);
   const [readings, setReadings] = useState(() =>
     createInitialSeries(SENSOR_CONFIG[initialSensor].base)
   );
 
   const config = SENSOR_CONFIG[sensorType];
 
+  const loadLiveHistory = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await getDeviceTelemetry(config.deviceId, 20);
+      const rows = Array.isArray(res?.data) ? res.data : [];
+      if (rows.length > 0) {
+        const mapped = rows
+          .slice()
+          .reverse()
+          .map((item) => ({
+            time: formatTime(item.timestamp || Date.now()),
+            value: Number(item.value),
+          }));
+        setReadings(mapped);
+        setDataSource("live");
+      } else {
+        setReadings(createInitialSeries(config.base));
+        setDataSource("simulated");
+      }
+    } catch {
+      setReadings(createInitialSeries(config.base));
+      setDataSource("simulated");
+    } finally {
+      setLoading(false);
+    }
+  }, [config.deviceId, config.base]);
+
   useEffect(() => {
-    setReadings(createInitialSeries(config.base));
-  }, [sensorType, config.base]);
+    loadLiveHistory();
+  }, [loadLiveHistory]);
 
   useEffect(() => {
     if (!isStreaming) return undefined;
     const timer = setInterval(() => {
-      const nextTime = new Date().toLocaleTimeString([], {
-        hour12: false,
-        minute: "2-digit",
-        second: "2-digit"
-      });
+      if (dataSource === "live") {
+        loadLiveHistory();
+        return;
+      }
+      const nextTime = formatTime(Date.now());
       const delta = (Math.random() - 0.45) * (sensorType === "temperature" ? 4 : 1.2);
       setReadings((prev) => {
         const lastVal = prev[prev.length - 1]?.value ?? config.base;
-        const nextVal = Number(
-          Math.max(0, lastVal + delta).toFixed(1)
-        );
+        const nextVal = Number(Math.max(0, lastVal + delta).toFixed(1));
         return [...prev.slice(-14), { time: nextTime, value: nextVal }];
       });
-    }, 2000);
+    }, dataSource === "live" ? 5000 : 2000);
 
     return () => clearInterval(timer);
-  }, [isStreaming, sensorType, config.base]);
+  }, [isStreaming, dataSource, sensorType, config.base, loadLiveHistory]);
 
-  const triggerSpike = () => {
-    const spikeTime = new Date().toLocaleTimeString([], {
-      hour12: false,
-      minute: "2-digit",
-      second: "2-digit"
-    });
+  const triggerSpike = async () => {
     const spikeValue = Number((config.threshold + 6.4).toFixed(1));
-    setReadings((prev) => [...prev.slice(-14), { time: spikeTime, value: spikeValue }]);
+    setReadings((prev) => [
+      ...prev.slice(-14),
+      { time: formatTime(Date.now()), value: spikeValue },
+    ]);
+
+    if (dataSource === "live") {
+      try {
+        await sendTelemetry({
+          deviceId: config.deviceId,
+          sensorType: config.label,
+          value: spikeValue,
+          unit: config.unit,
+        });
+      } catch {
+        // Keep local spike visible if backend write fails
+      }
+    }
   };
 
   const stats = useMemo(() => {
     const values = readings.map((r) => r.value);
     const current = values[values.length - 1] ?? 0;
-    const min = Math.min(...values);
-    const max = Math.max(...values);
-    const avg = (values.reduce((acc, v) => acc + v, 0) / values.length).toFixed(1);
+    const min = values.length ? Math.min(...values) : 0;
+    const max = values.length ? Math.max(...values) : 0;
+    const avg = values.length
+      ? (values.reduce((acc, v) => acc + v, 0) / values.length).toFixed(1)
+      : "0.0";
     return { current, min, max, avg, breached: current >= config.threshold };
   }, [readings, config.threshold]);
 
@@ -138,7 +186,7 @@ export default function TelemetryChart({ initialSensor = "temperature" }) {
         borderWidth: 2.5,
         pointRadius: 3.5,
         tension: 0.35,
-        fill: true
+        fill: true,
       },
       {
         label: `Alert Threshold (${config.threshold} ${config.unit})`,
@@ -147,26 +195,20 @@ export default function TelemetryChart({ initialSensor = "temperature" }) {
         borderDash: [6, 6],
         borderWidth: 1.5,
         pointRadius: 0,
-        fill: false
-      }
-    ]
+        fill: false,
+      },
+    ],
   };
 
   const chartOptions = {
     responsive: true,
     maintainAspectRatio: false,
     animation: { duration: 250 },
-    plugins: {
-      legend: { position: "top" }
-    },
+    plugins: { legend: { position: "top" } },
     scales: {
-      y: {
-        grid: { color: "#e2e8f0" }
-      },
-      x: {
-        grid: { display: false }
-      }
-    }
+      y: { grid: { color: "#e2e8f0" } },
+      x: { grid: { display: false } },
+    },
   };
 
   return (
@@ -188,8 +230,16 @@ export default function TelemetryChart({ initialSensor = "temperature" }) {
           gap: 12px;
           margin-bottom: 16px;
         }
-        .nf-chart-top h2 { margin: 0 0 4px; font-size: 18px; color: #0f172a; }
-        .nf-chart-top p { margin: 0; font-size: 12px; color: #64748b; }
+        .nf-chart-top h2 { margin: 0 0 6px; font-size: 18px; color: #0f172a; }
+        .nf-chart-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; color: #64748b; }
+        .nf-source-badge {
+          padding: 3px 9px;
+          border-radius: 999px;
+          font-size: 11px;
+          font-weight: 700;
+        }
+        .nf-source-live { background: #dcfce7; color: #15803d; }
+        .nf-source-sim { background: #fef3c7; color: #b45309; }
         .nf-chart-controls { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
         .nf-chart-controls select, .nf-chart-btn {
           padding: 7px 12px;
@@ -228,12 +278,21 @@ export default function TelemetryChart({ initialSensor = "temperature" }) {
       <div className="nf-chart-top">
         <div>
           <h2>Live Telemetry Stream — {config.deviceId}</h2>
-          <p>
-            Status:{" "}
-            <strong style={{ color: stats.breached ? "#dc2626" : "#15803d" }}>
-              {stats.breached ? "THRESHOLD BREACHED" : "NORMAL"}
-            </strong>
-          </p>
+          <div className="nf-chart-meta">
+            <span
+              className={`nf-source-badge ${
+                dataSource === "live" ? "nf-source-live" : "nf-source-sim"
+              }`}
+            >
+              ● {dataSource === "live" ? "LIVE MONGODB" : "SIMULATION MODE"}
+            </span>
+            <span>
+              Status:{" "}
+              <strong style={{ color: stats.breached ? "#dc2626" : "#15803d" }}>
+                {stats.breached ? "THRESHOLD BREACHED" : "NORMAL"}
+              </strong>
+            </span>
+          </div>
         </div>
 
         <div className="nf-chart-controls">
@@ -245,6 +304,10 @@ export default function TelemetryChart({ initialSensor = "temperature" }) {
             ))}
           </select>
 
+          <button className="nf-chart-btn" onClick={loadLiveHistory} disabled={loading}>
+            {loading ? "Syncing..." : "Sync Backend"}
+          </button>
+
           <button
             className="nf-chart-btn"
             onClick={() => setIsStreaming((prev) => !prev)}
@@ -252,10 +315,7 @@ export default function TelemetryChart({ initialSensor = "temperature" }) {
             {isStreaming ? "Pause Stream" : "Resume Stream"}
           </button>
 
-          <button
-            className="nf-chart-btn nf-chart-btn-spike"
-            onClick={triggerSpike}
-          >
+          <button className="nf-chart-btn nf-chart-btn-spike" onClick={triggerSpike}>
             Simulate Spike
           </button>
         </div>
