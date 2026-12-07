@@ -1,9 +1,11 @@
-import React, { useCallback, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ReactFlow,
   Background,
   Controls,
   MiniMap,
+  Handle,
+  Position,
   addEdge,
   useNodesState,
   useEdgesState,
@@ -13,242 +15,305 @@ import RuleNode from "../components/RuleNode";
 import WorkflowExecutionPanel from "../components/WorkflowExecutionPanel";
 import {
   saveWorkflow,
+  updateWorkflow,
   compileWorkflow,
   startExecution,
   stopExecution,
+  getExecutionById,
+  getExecutionLogs,
   publishSensorEvent,
 } from "../services/api";
 
-const SENSOR_DEFAULTS = {
-  Temperature: { unit: "°C", threshold: 75, sample: 82 },
-  Humidity: { unit: "%", threshold: 80, sample: 65 },
-  Pressure: { unit: "bar", threshold: 10, sample: 11.4 },
-  Vibration: { unit: "mm/s", threshold: 6, sample: 7.2 },
+const FIELD_DEFAULTS = {
+  temperature: { label: "Temperature", unit: "°C", value: 75, sample: 82 },
+  humidity: { label: "Humidity", unit: "%", value: 80, sample: 65 },
+  pressure: { label: "Pressure", unit: "bar", value: 10, sample: 11.4 },
+  vibration: { label: "Vibration", unit: "mm/s", value: 6, sample: 7.2 },
 };
+
+const SUPPORTED_ACTIONS = ["send_alert", "log_event", "update_result"];
+
+function TriggerNode({ data = {} }) {
+  return (
+    <div style={{
+      width: 215,
+      padding: 14,
+      background: "#ffffff",
+      border: "2px solid #0891b2",
+      borderRadius: 12,
+      boxShadow: "0 4px 14px rgba(15, 23, 42, 0.08)",
+      fontFamily: '"Segoe UI", Arial, sans-serif',
+    }}>
+      <span style={{ fontSize: 10, fontWeight: 700, padding: "2px 8px", borderRadius: 999, background: "#cffafe", color: "#0e7490" }}>
+        TRIGGER
+      </span>
+      <h4 style={{ margin: "10px 0 6px", fontSize: 15, color: "#0f172a" }}>
+        {data.label || "IoT Sensor Stream"}
+      </h4>
+      <div style={{ background: "#f8fafc", padding: 8, borderRadius: 8, fontSize: 12, color: "#475569" }}>
+        Event: <strong>{data.event || "sensor_data"}</strong>
+      </div>
+      <Handle type="source" position={Position.Right} style={{ background: "#0891b2", width: 10, height: 10 }} />
+    </div>
+  );
+}
+
+function ActionNode({ data = {} }) {
+  return (
+    <div style={{
+      width: 215,
+      padding: 14,
+      background: "#ffffff",
+      border: "2px solid #dc2626",
+      borderRadius: 12,
+      boxShadow: "0 4px 14px rgba(15, 23, 42, 0.08)",
+      fontFamily: '"Segoe UI", Arial, sans-serif',
+    }}>
+      <Handle type="target" position={Position.Left} style={{ background: "#dc2626", width: 10, height: 10 }} />
+      <span style={{ fontSize: 10, fontWeight: 700, padding: "2px 8px", borderRadius: 999, background: "#fee2e2", color: "#b91c1c" }}>
+        ACTION
+      </span>
+      <h4 style={{ margin: "10px 0 6px", fontSize: 15, color: "#0f172a" }}>
+        {data.label || "Dispatch Alert"}
+      </h4>
+      <div style={{ background: "#fef2f2", padding: 8, borderRadius: 8, fontSize: 12, color: "#991b1b" }}>
+        Action: <strong>{data.action || "send_alert"}</strong>
+      </div>
+    </div>
+  );
+}
 
 const PRESETS = {
   turbine: {
     name: "Turbine Overheat Protection",
     nodes: [
       {
-        id: "rule-1",
-        type: "ruleNode",
-        position: { x: 70, y: 120 },
-        data: {
-          title: "High Temperature Warning",
-          sensor: "Temperature",
-          operator: ">",
-          threshold: 75,
-          unit: "°C",
-          severity: "warning",
-          enabled: true,
-        },
+        id: "trigger-1",
+        type: "trigger",
+        position: { x: 40, y: 150 },
+        data: { label: "Turbine Telemetry Stream", event: "sensor_data" },
       },
       {
-        id: "rule-2",
-        type: "ruleNode",
-        position: { x: 390, y: 120 },
-        data: {
-          title: "Critical Thermal Cutoff",
-          sensor: "Temperature",
-          operator: ">=",
-          threshold: 90,
-          unit: "°C",
-          severity: "critical",
-          enabled: true,
-        },
+        id: "condition-1",
+        type: "condition",
+        position: { x: 320, y: 140 },
+        data: { label: "High Temperature Check", field: "temperature", operator: ">", value: 75 },
       },
       {
-        id: "rule-3",
-        type: "ruleNode",
-        position: { x: 710, y: 120 },
-        data: {
-          title: "Pipeline Pressure Check",
-          sensor: "Pressure",
-          operator: ">",
-          threshold: 10,
-          unit: "bar",
-          severity: "critical",
-          enabled: true,
-        },
+        id: "action-1",
+        type: "action",
+        position: { x: 640, y: 70 },
+        data: { label: "Send Overheat Alert", action: "send_alert", params: { severity: "critical", message: "Turbine temperature exceeded 75°C" } },
+      },
+      {
+        id: "action-2",
+        type: "action",
+        position: { x: 640, y: 230 },
+        data: { label: "Log Normal Reading", action: "log_event", params: { level: "info", message: "Temperature within safe range" } },
       },
     ],
     edges: [
-      { id: "e1-2", source: "rule-1", target: "rule-2" },
-      { id: "e2-3", source: "rule-2", target: "rule-3" },
+      { id: "e-t1-c1", source: "trigger-1", target: "condition-1" },
+      { id: "e-c1-a1", source: "condition-1", sourceHandle: "true", target: "action-1" },
+      { id: "e-c1-a2", source: "condition-1", sourceHandle: "false", target: "action-2" },
     ],
   },
   motor: {
-    name: "Motor Vibration & Humidity Guard",
+    name: "Motor Vibration Guard",
     nodes: [
       {
-        id: "rule-m1",
-        type: "ruleNode",
-        position: { x: 100, y: 130 },
-        data: {
-          title: "Bearing Vibration Spike",
-          sensor: "Vibration",
-          operator: ">=",
-          threshold: 6,
-          unit: "mm/s",
-          severity: "critical",
-          enabled: true,
-        },
+        id: "trigger-m1",
+        type: "trigger",
+        position: { x: 40, y: 140 },
+        data: { label: "Motor Telemetry Stream", event: "sensor_data" },
       },
       {
-        id: "rule-m2",
-        type: "ruleNode",
-        position: { x: 450, y: 130 },
-        data: {
-          title: "Motor Room Humidity",
-          sensor: "Humidity",
-          operator: ">",
-          threshold: 75,
-          unit: "%",
-          severity: "warning",
-          enabled: true,
-        },
+        id: "condition-m1",
+        type: "condition",
+        position: { x: 320, y: 130 },
+        data: { label: "Vibration Spike Check", field: "vibration", operator: ">=", value: 6 },
+      },
+      {
+        id: "action-m1",
+        type: "action",
+        position: { x: 640, y: 130 },
+        data: { label: "Trigger Vibration Alert", action: "send_alert", params: { severity: "warning", message: "Motor vibration exceeded 6 mm/s" } },
       },
     ],
-    edges: [{ id: "em1-2", source: "rule-m1", target: "rule-m2" }],
+    edges: [
+      { id: "em-t1-c1", source: "trigger-m1", target: "condition-m1" },
+      { id: "em-c1-a1", source: "condition-m1", sourceHandle: "true", target: "action-m1" },
+    ],
   },
 };
 
-function evaluateCondition(reading, operator, threshold) {
+function evaluateCondition(reading, operator, value) {
   switch (operator) {
-    case ">":
-      return reading > threshold;
-    case ">=":
-      return reading >= threshold;
-    case "<":
-      return reading < threshold;
-    case "<=":
-      return reading <= threshold;
-    case "==":
-      return reading === threshold;
-    case "!=":
-      return reading !== threshold;
-    default:
-      return false;
+    case ">": return reading > value;
+    case ">=": return reading >= value;
+    case "<": return reading < value;
+    case "<=": return reading <= value;
+    case "==": return reading === value;
+    case "!=": return reading !== value;
+    default: return false;
   }
 }
 
-function toBackendWorkflowPayload(name, canvasNodes) {
-  const activeNodes = canvasNodes.filter((n) => n.data.enabled);
-  const targetNodes = activeNodes.length > 0 ? activeNodes : canvasNodes;
-
-  const backendNodes = [
-    {
-      id: "trigger-1",
-      type: "trigger",
-      data: { event: "sensor_data", label: "IoT Sensor Stream" },
-    },
-  ];
-  const backendEdges = [];
-  let prevId = "trigger-1";
-
-  targetNodes.forEach((node, idx) => {
-    const condId = `cond-${idx + 1}`;
-    backendNodes.push({
-      id: condId,
-      type: "condition",
+function serializeWorkflowGraph(name, nodes, edges) {
+  const cleanNodes = nodes.map((node) => {
+    if (node.type === "trigger") {
+      return {
+        id: node.id,
+        type: "trigger",
+        data: {
+          event: node.data.event || "sensor_data",
+          label: node.data.label || "Sensor Trigger",
+        },
+      };
+    }
+    if (node.type === "condition") {
+      return {
+        id: node.id,
+        type: "condition",
+        data: {
+          field: String(node.data.field || "temperature").toLowerCase(),
+          operator: node.data.operator || ">",
+          value: Number(node.data.value ?? 0),
+          label: node.data.label || "Condition",
+        },
+      };
+    }
+    return {
+      id: node.id,
+      type: "action",
       data: {
-        field: node.data.sensor.toLowerCase(),
-        operator: node.data.operator,
-        value: Number(node.data.threshold),
-        label: node.data.title,
+        action: node.data.action || "send_alert",
+        params: node.data.params || {},
+        label: node.data.label || "Action",
       },
-    });
-    backendEdges.push({
-      id: `edge-${prevId}-${condId}`,
-      source: prevId,
-      target: condId,
-    });
-    prevId = condId;
+    };
   });
 
-  backendNodes.push({
-    id: "action-1",
-    type: "action",
-    data: {
-      action: "send_alert",
-      label: "Dispatch IoT Alert",
-      params: { workflowName: name, severity: targetNodes[0]?.data?.severity || "warning" },
-    },
-  });
-  backendEdges.push({
-    id: `edge-${prevId}-action-1`,
-    source: prevId,
-    target: "action-1",
-  });
+  const cleanEdges = edges.map((edge) => ({
+    id: edge.id,
+    source: edge.source,
+    target: edge.target,
+    ...(edge.sourceHandle ? { sourceHandle: edge.sourceHandle } : {}),
+  }));
 
-  return { name, nodes: backendNodes, edges: backendEdges };
+  return { name, nodes: cleanNodes, edges: cleanEdges };
 }
 
 export default function RuleBuilder() {
   const [workflowName, setWorkflowName] = useState(PRESETS.turbine.name);
   const [nodes, setNodes, onNodesChange] = useNodesState(PRESETS.turbine.nodes);
   const [edges, setEdges, onEdgesChange] = useEdgesState(PRESETS.turbine.edges);
-  const [selectedNodeId, setSelectedNodeId] = useState("rule-1");
+  const [selectedNodeId, setSelectedNodeId] = useState("condition-1");
   const [showJson, setShowJson] = useState(false);
   const [copied, setCopied] = useState(false);
 
-  const [simSensor, setSimSensor] = useState("Temperature");
+  const [simField, setSimField] = useState("temperature");
   const [simValue, setSimValue] = useState(82);
   const [simActive, setSimActive] = useState(true);
 
   const [savedWorkflowId, setSavedWorkflowId] = useState(null);
+  const [isDirty, setIsDirty] = useState(true);
   const [executionId, setExecutionId] = useState(null);
   const [execStatus, setExecStatus] = useState("pending");
   const [execLogs, setExecLogs] = useState([]);
   const [busy, setBusy] = useState(false);
 
-  const nodeTypes = useMemo(() => ({ ruleNode: RuleNode }), []);
+  const nodeTypes = useMemo(
+    () => ({ trigger: TriggerNode, condition: RuleNode, action: ActionNode }),
+    []
+  );
+
   const selectedNode = nodes.find((n) => n.id === selectedNodeId);
 
-  const appendLog = (message, level = "info") => {
+  const appendLog = useCallback((message, level = "info") => {
     const timestamp = new Date().toLocaleTimeString([], { hour12: false });
-    setExecLogs((prev) => [{ timestamp, level, message }, ...prev].slice(0, 30));
-  };
+    setExecLogs((prev) => [{ timestamp, level, message }, ...prev].slice(0, 40));
+  }, []);
 
-  const triggeredNodes = useMemo(() => {
-    if (!simActive) return [];
-    return nodes.filter(
-      (n) =>
-        n.data.enabled &&
-        n.data.sensor === simSensor &&
-        evaluateCondition(Number(simValue), n.data.operator, Number(n.data.threshold))
-    );
-  }, [nodes, simActive, simSensor, simValue]);
+  const syncExecutionFromBackend = useCallback(async (id) => {
+    if (!id) return;
+    try {
+      const [execRes, logsRes] = await Promise.all([
+        getExecutionById(id),
+        getExecutionLogs(id),
+      ]);
+      const backendStatus = (execRes?.data?.status || execRes?.status || "").toLowerCase();
+      if (backendStatus) {
+        setExecStatus(backendStatus === "completed" ? "success" : backendStatus);
+      }
+      const backendLogs = Array.isArray(logsRes?.data) ? logsRes.data : [];
+      if (backendLogs.length > 0) {
+        setExecLogs(
+          backendLogs
+            .slice()
+            .reverse()
+            .map((entry) => ({
+              timestamp: entry.at
+                ? new Date(entry.at).toLocaleTimeString([], { hour12: false })
+                : "BACKEND",
+              level: entry.level || "info",
+              message: entry.message || JSON.stringify(entry),
+            }))
+        );
+      }
+    } catch {
+      // Preserve last known state if backend polling fails temporarily
+    }
+  }, []);
 
-  const triggeredIds = useMemo(
-    () => new Set(triggeredNodes.map((n) => n.id)),
-    [triggeredNodes]
-  );
+  useEffect(() => {
+    if (!executionId || execStatus !== "running") return undefined;
+    syncExecutionFromBackend(executionId);
+    const timer = setInterval(() => syncExecutionFromBackend(executionId), 3000);
+    return () => clearInterval(timer);
+  }, [executionId, execStatus, syncExecutionFromBackend]);
+
+  const conditionResults = useMemo(() => {
+    const map = new Map();
+    if (!simActive) return map;
+    nodes.forEach((n) => {
+      if (n.type === "condition" && n.data.field === simField) {
+        map.set(n.id, evaluateCondition(Number(simValue), n.data.operator, Number(n.data.value)));
+      }
+    });
+    return map;
+  }, [nodes, simActive, simField, simValue]);
 
   const styledEdges = useMemo(
     () =>
       edges.map((edge) => {
-        const isHot =
+        const branch = edge.sourceHandle === "false" ? "false" : "true";
+        const condMatch = conditionResults.get(edge.source);
+        const isActiveBranch =
           simActive &&
-          (triggeredIds.has(edge.source) || triggeredIds.has(edge.target));
+          condMatch !== undefined &&
+          ((condMatch && branch === "true") || (!condMatch && branch === "false"));
+
         return {
           ...edge,
           animated: true,
-          style: isHot
+          label: edge.sourceHandle ? edge.sourceHandle.toUpperCase() : undefined,
+          style: isActiveBranch
             ? {
-                stroke: "#ef4444",
-                strokeWidth: 3.5,
-                filter: "drop-shadow(0 0 6px rgba(239, 68, 68, 0.75))",
+                stroke: branch === "true" ? "#15803d" : "#dc2626",
+                strokeWidth: 3.2,
               }
             : { stroke: "#2563eb", strokeWidth: 2 },
         };
       }),
-    [edges, simActive, triggeredIds]
+    [edges, simActive, conditionResults]
   );
 
   const onConnect = useCallback(
-    (connection) => setEdges((eds) => addEdge(connection, eds)),
+    (connection) => {
+      setEdges((eds) => addEdge(connection, eds));
+      setIsDirty(true);
+    },
     [setEdges]
   );
 
@@ -257,82 +322,77 @@ export default function RuleBuilder() {
     setWorkflowName(preset.name);
     setNodes(preset.nodes);
     setEdges(preset.edges);
-    setSelectedNodeId(preset.nodes[0]?.id || null);
+    setSelectedNodeId(preset.nodes[1]?.id || preset.nodes[0]?.id || null);
     setSavedWorkflowId(null);
+    setIsDirty(true);
   };
 
-  const addRuleNode = () => {
-    const nextIndex = nodes.length + 1;
-    const newId = `rule-${Date.now()}`;
-    const newNode = {
-      id: newId,
-      type: "ruleNode",
-      position: {
-        x: 90 + (nextIndex % 3) * 290,
-        y: 260 + Math.floor(nextIndex / 3) * 150,
-      },
-      data: {
-        title: `Sensor Rule ${nextIndex}`,
-        sensor: "Pressure",
-        operator: ">",
-        threshold: 10,
-        unit: "bar",
-        severity: "warning",
-        enabled: true,
-      },
-    };
-    setNodes((nds) => [...nds, newNode]);
-    setSelectedNodeId(newId);
+  const addNode = (type) => {
+    const id = `${type}-${Date.now()}`;
+    const offset = (nodes.length % 4) * 55;
+    let data;
+    if (type === "trigger") {
+      data = { label: "New Sensor Trigger", event: "sensor_data" };
+    } else if (type === "condition") {
+      data = { label: "New Condition", field: "pressure", operator: ">", value: 10 };
+    } else {
+      data = { label: "New Action", action: "send_alert", params: { severity: "warning" } };
+    }
+    setNodes((nds) => [...nds, { id, type, position: { x: 180 + offset, y: 260 + offset }, data }]);
+    setSelectedNodeId(id);
+    setIsDirty(true);
   };
 
   const deleteSelectedNode = () => {
     if (!selectedNodeId) return;
     setNodes((nds) => nds.filter((n) => n.id !== selectedNodeId));
-    setEdges((eds) =>
-      eds.filter((e) => e.source !== selectedNodeId && e.target !== selectedNodeId)
-    );
+    setEdges((eds) => eds.filter((e) => e.source !== selectedNodeId && e.target !== selectedNodeId));
     setSelectedNodeId(null);
+    setIsDirty(true);
   };
 
   const updateSelectedNode = (field, value) => {
     if (!selectedNodeId) return;
     setNodes((nds) =>
-      nds.map((node) => {
-        if (node.id !== selectedNodeId) return node;
-        const updatedData = { ...node.data, [field]: value };
-        if (field === "sensor" && SENSOR_DEFAULTS[value]) {
-          updatedData.unit = SENSOR_DEFAULTS[value].unit;
-        }
-        return { ...node, data: updatedData };
-      })
+      nds.map((node) =>
+        node.id === selectedNodeId ? { ...node, data: { ...node.data, [field]: value } } : node
+      )
     );
+    setIsDirty(true);
   };
 
   const backendPayload = useMemo(
-    () => toBackendWorkflowPayload(workflowName, nodes),
-    [workflowName, nodes]
+    () => serializeWorkflowGraph(workflowName, nodes, edges),
+    [workflowName, nodes, edges]
   );
 
-  const ensureSavedWorkflow = async () => {
-    if (savedWorkflowId) return savedWorkflowId;
+  const syncWorkflowToBackend = async () => {
+    if (savedWorkflowId && !isDirty) return savedWorkflowId;
+    if (savedWorkflowId && isDirty) {
+      await updateWorkflow(savedWorkflowId, backendPayload);
+      setIsDirty(false);
+      appendLog(`Updated workflow ${savedWorkflowId} in backend`);
+      return savedWorkflowId;
+    }
     const res = await saveWorkflow(backendPayload);
     const id = res?.data?.id || res?.id;
     setSavedWorkflowId(id);
-    appendLog(`Workflow saved to MongoDB (id: ${id})`);
+    setIsDirty(false);
+    appendLog(`Saved new workflow to backend (id: ${id})`);
     return id;
   };
 
   const handleCompile = async () => {
     setBusy(true);
     try {
-      const id = await ensureSavedWorkflow();
+      const id = await syncWorkflowToBackend();
       const res = await compileWorkflow(id);
       const order = res?.data?.executionOrder?.join(" -> ") || "compiled";
       setExecStatus("success");
-      appendLog(`RxJS pipeline compiled: ${order}`);
+      appendLog(`Compiled RxJS pipeline: ${order}`);
     } catch (err) {
       setExecStatus("failed");
-      appendLog(`Compile failed (backend offline or invalid): ${err.message}`, "error");
+      appendLog(`Compile failed: ${err.message}`, "error");
     } finally {
       setBusy(false);
     }
@@ -341,12 +401,13 @@ export default function RuleBuilder() {
   const handleExecute = async () => {
     setBusy(true);
     try {
-      const id = await ensureSavedWorkflow();
+      const id = await syncWorkflowToBackend();
       const res = await startExecution(id);
       const execId = res?.data?.id || res?.id;
       setExecutionId(execId);
       setExecStatus("running");
-      appendLog(`Live RxJS execution started (executionId: ${execId})`);
+      appendLog(`Started backend execution (id: ${execId})`);
+      await syncExecutionFromBackend(execId);
     } catch (err) {
       setExecStatus("failed");
       appendLog(`Execution start failed: ${err.message}`, "error");
@@ -358,14 +419,14 @@ export default function RuleBuilder() {
   const handleStop = async () => {
     if (!executionId) {
       setExecStatus("stopped");
-      appendLog("Execution stopped locally.", "warn");
+      appendLog("Execution stopped.", "warn");
       return;
     }
     setBusy(true);
     try {
       await stopExecution(executionId);
+      await syncExecutionFromBackend(executionId);
       setExecStatus("stopped");
-      appendLog(`Execution ${executionId} stopped cleanly.`, "warn");
       setExecutionId(null);
     } catch (err) {
       appendLog(`Stop failed: ${err.message}`, "error");
@@ -377,16 +438,16 @@ export default function RuleBuilder() {
   const handleDispatchLiveEvent = async () => {
     setBusy(true);
     try {
-      const payload = {
+      await publishSensorEvent({
         type: "sensor_data",
-        data: { [simSensor.toLowerCase()]: Number(simValue) },
-      };
-      await publishSensorEvent(payload);
-      appendLog(
-        `Event ingested via /api/events: ${simSensor} = ${simValue} ${SENSOR_DEFAULTS[simSensor].unit}`
-      );
+        data: { [simField]: Number(simValue) },
+      });
+      appendLog(`Published /api/events: { ${simField}: ${simValue} }`);
+      if (executionId) {
+        setTimeout(() => syncExecutionFromBackend(executionId), 600);
+      }
     } catch (err) {
-      appendLog(`Live /api/events dispatch failed: ${err.message}`, "error");
+      appendLog(`Event publish failed: ${err.message}`, "error");
     } finally {
       setBusy(false);
     }
@@ -398,144 +459,50 @@ export default function RuleBuilder() {
     setTimeout(() => setCopied(false), 1800);
   };
 
+  const matchedCount = [...conditionResults.values()].filter(Boolean).length;
+
   return (
     <main className="nf-rb">
       <style>{`
         * { box-sizing: border-box; }
-        .nf-rb {
-          min-height: 100vh;
-          background: #f1f5f9;
-          color: #0f172a;
-          font-family: "Segoe UI", Arial, sans-serif;
-        }
-        .nf-topbar {
-          background: #0f172a;
-          color: #f8fafc;
-          padding: 18px 26px;
-          display: flex;
-          justify-content: space-between;
-          align-items: center;
-          flex-wrap: wrap;
-          gap: 14px;
-        }
-        .nf-topbar h1 { margin: 0 0 4px; font-size: 20px; letter-spacing: 0.2px; }
+        .nf-rb { min-height: 100vh; background: #f1f5f9; color: #0f172a; font-family: "Segoe UI", Arial, sans-serif; }
+        .nf-topbar { background: #0f172a; color: #f8fafc; padding: 16px 26px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; }
+        .nf-topbar h1 { margin: 0 0 4px; font-size: 20px; }
         .nf-topbar p { margin: 0; font-size: 12px; color: #94a3b8; }
         .nf-actions { display: flex; gap: 8px; flex-wrap: wrap; }
-        .nf-btn {
-          padding: 8px 13px;
-          border-radius: 8px;
-          border: 1px solid #334155;
-          background: #1e293b;
-          color: #f8fafc;
-          font-size: 12px;
-          font-weight: 600;
-          cursor: pointer;
-        }
+        .nf-btn { padding: 8px 12px; border-radius: 8px; border: 1px solid #334155; background: #1e293b; color: #f8fafc; font-size: 12px; font-weight: 600; cursor: pointer; }
         .nf-btn:hover { background: #334155; }
         .nf-btn-primary { background: #2563eb; border-color: #2563eb; }
-        .nf-btn-primary:hover { background: #1d4ed8; }
-        .nf-btn-danger {
-          width: 100%;
-          margin-top: 8px;
-          background: #fee2e2;
-          color: #b91c1c;
-          border: 1px solid #fecaca;
-        }
-        .nf-simbar {
-          background: #ffffff;
-          border-bottom: 1px solid #e2e8f0;
-          padding: 12px 26px;
-          display: flex;
-          align-items: center;
-          justify-content: space-between;
-          flex-wrap: wrap;
-          gap: 12px;
-        }
+        .nf-btn-danger { width: 100%; margin-top: 8px; background: #fee2e2; color: #b91c1c; border: 1px solid #fecaca; }
+        .nf-simbar { background: #ffffff; border-bottom: 1px solid #e2e8f0; padding: 12px 26px; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
         .nf-sim-controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 13px; }
-        .nf-sim-controls select, .nf-sim-controls input {
-          padding: 6px 10px;
-          border: 1px solid #cbd5e1;
-          border-radius: 6px;
-          font-size: 13px;
-        }
-        .nf-status-pill {
-          padding: 6px 12px;
-          border-radius: 999px;
-          font-size: 12px;
-          font-weight: 700;
-        }
-        .nf-pill-alert { background: #fee2e2; color: #b91c1c; }
-        .nf-pill-ok { background: #dcfce7; color: #15803d; }
-        .nf-body {
-          padding: 20px 26px;
-          display: grid;
-          grid-template-columns: 1fr 320px;
-          gap: 18px;
-        }
-        .nf-canvas {
-          height: 500px;
-          background: #ffffff;
-          border: 1px solid #cbd5e1;
-          border-radius: 14px;
-          overflow: hidden;
-          box-shadow: 0 4px 16px rgba(15, 23, 42, 0.05);
-        }
-        .nf-panel {
-          background: #ffffff;
-          border: 1px solid #cbd5e1;
-          border-radius: 14px;
-          padding: 18px;
-          height: fit-content;
-          box-shadow: 0 4px 16px rgba(15, 23, 42, 0.05);
-        }
-        .nf-panel h2 { margin: 0 0 14px; font-size: 15px; }
+        .nf-sim-controls select, .nf-sim-controls input { padding: 6px 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 13px; }
+        .nf-pill { padding: 6px 12px; border-radius: 999px; font-size: 12px; font-weight: 700; }
+        .nf-pill-alert { background: #dcfce7; color: #15803d; }
+        .nf-pill-idle { background: #f1f5f9; color: #475569; }
+        .nf-body { padding: 20px 26px; display: grid; grid-template-columns: 1fr 320px; gap: 18px; }
+        .nf-canvas { height: 500px; background: #ffffff; border: 1px solid #cbd5e1; border-radius: 14px; overflow: hidden; }
+        .nf-panel { background: #ffffff; border: 1px solid #cbd5e1; border-radius: 14px; padding: 18px; height: fit-content; }
+        .nf-panel h2 { margin: 0 0 12px; font-size: 15px; }
         .nf-field { margin-bottom: 11px; }
-        .nf-field label {
-          display: block;
-          font-size: 11px;
-          text-transform: uppercase;
-          letter-spacing: 0.4px;
-          color: #64748b;
-          margin-bottom: 4px;
-          font-weight: 700;
-        }
-        .nf-field input, .nf-field select {
-          width: 100%;
-          padding: 8px 10px;
-          border: 1px solid #cbd5e1;
-          border-radius: 8px;
-          font-size: 13px;
-        }
+        .nf-field label { display: block; font-size: 11px; text-transform: uppercase; color: #64748b; margin-bottom: 4px; font-weight: 700; }
+        .nf-field input, .nf-field select { width: 100%; padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 13px; }
         .nf-bottom { padding: 0 26px 26px; }
-        .nf-json {
-          margin-top: 16px;
-          background: #0f172a;
-          color: #38bdf8;
-          padding: 16px;
-          border-radius: 12px;
-          font-size: 12px;
-          overflow-x: auto;
-        }
-        @media (max-width: 920px) {
-          .nf-body { grid-template-columns: 1fr; }
-        }
+        .nf-json { margin-top: 16px; background: #0f172a; color: #38bdf8; padding: 16px; border-radius: 12px; font-size: 12px; overflow-x: auto; }
+        @media (max-width: 920px) { .nf-body { grid-template-columns: 1fr; } }
       `}</style>
 
       <header className="nf-topbar">
         <div>
           <h1>NexusFlow Visual Rule Engine</h1>
-          <p>Drag, connect, compile to RxJS, and dispatch live events via /api/events</p>
+          <p>Exact React Flow graph serialization with TRUE/FALSE branching &amp; live RxJS execution</p>
         </div>
         <div className="nf-actions">
-          <button className="nf-btn" onClick={() => loadPreset("turbine")}>
-            Preset: Turbine Overheat
-          </button>
-          <button className="nf-btn" onClick={() => loadPreset("motor")}>
-            Preset: Motor Guard
-          </button>
-          <button className="nf-btn nf-btn-primary" onClick={addRuleNode}>
-            + Add Rule Node
-          </button>
+          <button className="nf-btn" onClick={() => loadPreset("turbine")}>Preset: Turbine Branching</button>
+          <button className="nf-btn" onClick={() => loadPreset("motor")}>Preset: Motor Guard</button>
+          <button className="nf-btn" onClick={() => addNode("trigger")}>+ Trigger</button>
+          <button className="nf-btn nf-btn-primary" onClick={() => addNode("condition")}>+ Condition</button>
+          <button className="nf-btn" onClick={() => addNode("action")}>+ Action</button>
           <button className="nf-btn" onClick={() => setShowJson((p) => !p)}>
             {showJson ? "Hide JSON" : "Workflow JSON"}
           </button>
@@ -549,19 +516,17 @@ export default function RuleBuilder() {
 
       <section className="nf-simbar">
         <div className="nf-sim-controls">
-          <strong>Live Rule Simulator:</strong>
+          <strong>Event Tester:</strong>
           <select
-            value={simSensor}
+            value={simField}
             onChange={(e) => {
-              const s = e.target.value;
-              setSimSensor(s);
-              setSimValue(SENSOR_DEFAULTS[s].sample);
+              const f = e.target.value;
+              setSimField(f);
+              setSimValue(FIELD_DEFAULTS[f].sample);
             }}
           >
-            {Object.keys(SENSOR_DEFAULTS).map((s) => (
-              <option key={s} value={s}>
-                {s}
-              </option>
+            {Object.entries(FIELD_DEFAULTS).map(([key, item]) => (
+              <option key={key} value={key}>{item.label}</option>
             ))}
           </select>
           <input
@@ -570,34 +535,14 @@ export default function RuleBuilder() {
             onChange={(e) => setSimValue(Number(e.target.value))}
             style={{ width: 90 }}
           />
-          <span>{SENSOR_DEFAULTS[simSensor].unit}</span>
-          <label style={{ display: "flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
-            <input
-              type="checkbox"
-              checked={simActive}
-              onChange={(e) => setSimActive(e.target.checked)}
-            />
-            Active
-          </label>
-          <button
-            className="nf-btn nf-btn-primary"
-            disabled={busy}
-            onClick={handleDispatchLiveEvent}
-          >
+          <span>{FIELD_DEFAULTS[simField].unit}</span>
+          <button className="nf-btn nf-btn-primary" disabled={busy} onClick={handleDispatchLiveEvent}>
             Send Live Event (/api/events)
           </button>
         </div>
 
-        <span
-          className={`nf-status-pill ${
-            triggeredNodes.length > 0 ? "nf-pill-alert" : "nf-pill-ok"
-          }`}
-        >
-          {triggeredNodes.length > 0
-            ? `● ${triggeredNodes.length} Rule Triggered (${triggeredNodes
-                .map((n) => n.data.title)
-                .join(", ")})`
-            : "● All Conditions Normal"}
+        <span className={`nf-pill ${matchedCount > 0 ? "nf-pill-alert" : "nf-pill-idle"}`}>
+          {isDirty ? "● Unsaved Graph Changes" : "● Synced with Backend"} | {matchedCount} TRUE Match
         </span>
       </section>
 
@@ -607,8 +552,14 @@ export default function RuleBuilder() {
             nodes={nodes}
             edges={styledEdges}
             nodeTypes={nodeTypes}
-            onNodesChange={onNodesChange}
-            onEdgesChange={onEdgesChange}
+            onNodesChange={(changes) => {
+              onNodesChange(changes);
+              if (changes.some((c) => c.type === "remove")) setIsDirty(true);
+            }}
+            onEdgesChange={(changes) => {
+              onEdgesChange(changes);
+              if (changes.some((c) => c.type === "remove")) setIsDirty(true);
+            }}
             onConnect={onConnect}
             onNodeClick={(_, node) => setSelectedNodeId(node.id)}
             fitView
@@ -620,7 +571,7 @@ export default function RuleBuilder() {
         </section>
 
         <aside className="nf-panel">
-          <h2>Inspector &amp; Configuration</h2>
+          <h2>Node Inspector</h2>
 
           <div className="nf-field">
             <label>Workflow Name</label>
@@ -629,7 +580,7 @@ export default function RuleBuilder() {
               value={workflowName}
               onChange={(e) => {
                 setWorkflowName(e.target.value);
-                setSavedWorkflowId(null);
+                setIsDirty(true);
               }}
             />
           </div>
@@ -637,78 +588,78 @@ export default function RuleBuilder() {
           {selectedNode ? (
             <>
               <div className="nf-field">
-                <label>Node Title</label>
+                <label>Node Label ({selectedNode.type})</label>
                 <input
                   type="text"
-                  value={selectedNode.data.title}
-                  onChange={(e) => updateSelectedNode("title", e.target.value)}
+                  value={selectedNode.data.label || ""}
+                  onChange={(e) => updateSelectedNode("label", e.target.value)}
                 />
               </div>
 
-              <div className="nf-field">
-                <label>Sensor Type</label>
-                <select
-                  value={selectedNode.data.sensor}
-                  onChange={(e) => updateSelectedNode("sensor", e.target.value)}
-                >
-                  {Object.keys(SENSOR_DEFAULTS).map((sensor) => (
-                    <option key={sensor} value={sensor}>
-                      {sensor}
-                    </option>
-                  ))}
-                </select>
-              </div>
+              {selectedNode.type === "trigger" && (
+                <div className="nf-field">
+                  <label>Event Name</label>
+                  <input
+                    type="text"
+                    value={selectedNode.data.event || "sensor_data"}
+                    onChange={(e) => updateSelectedNode("event", e.target.value)}
+                  />
+                </div>
+              )}
 
-              <div className="nf-field">
-                <label>Operator</label>
-                <select
-                  value={selectedNode.data.operator}
-                  onChange={(e) => updateSelectedNode("operator", e.target.value)}
-                >
-                  <option value=">">&gt;</option>
-                  <option value=">=">&gt;=</option>
-                  <option value="<">&lt;</option>
-                  <option value="<=">&lt;=</option>
-                  <option value="==">==</option>
-                  <option value="!=">!=</option>
-                </select>
-              </div>
+              {selectedNode.type === "condition" && (
+                <>
+                  <div className="nf-field">
+                    <label>Field (data.field)</label>
+                    <select
+                      value={selectedNode.data.field || "temperature"}
+                      onChange={(e) => updateSelectedNode("field", e.target.value)}
+                    >
+                      {Object.entries(FIELD_DEFAULTS).map(([key, item]) => (
+                        <option key={key} value={key}>{item.label} ({key})</option>
+                      ))}
+                    </select>
+                  </div>
 
-              <div className="nf-field">
-                <label>Threshold ({selectedNode.data.unit})</label>
-                <input
-                  type="number"
-                  value={selectedNode.data.threshold}
-                  onChange={(e) =>
-                    updateSelectedNode("threshold", Number(e.target.value))
-                  }
-                />
-              </div>
+                  <div className="nf-field">
+                    <label>Operator (data.operator)</label>
+                    <select
+                      value={selectedNode.data.operator || ">"}
+                      onChange={(e) => updateSelectedNode("operator", e.target.value)}
+                    >
+                      <option value=">">&gt;</option>
+                      <option value=">=">&gt;=</option>
+                      <option value="<">&lt;</option>
+                      <option value="<=">&lt;=</option>
+                      <option value="==">==</option>
+                      <option value="!=">!=</option>
+                    </select>
+                  </div>
 
-              <div className="nf-field">
-                <label>Alert Severity</label>
-                <select
-                  value={selectedNode.data.severity}
-                  onChange={(e) => updateSelectedNode("severity", e.target.value)}
-                >
-                  <option value="info">Info</option>
-                  <option value="warning">Warning</option>
-                  <option value="critical">Critical</option>
-                </select>
-              </div>
+                  <div className="nf-field">
+                    <label>Threshold Value (data.value)</label>
+                    <input
+                      type="number"
+                      value={selectedNode.data.value ?? 0}
+                      onChange={(e) => updateSelectedNode("value", Number(e.target.value))}
+                    />
+                  </div>
+                </>
+              )}
 
-              <div className="nf-field">
-                <label>Status</label>
-                <select
-                  value={selectedNode.data.enabled ? "active" : "disabled"}
-                  onChange={(e) =>
-                    updateSelectedNode("enabled", e.target.value === "active")
-                  }
-                >
-                  <option value="active">Active</option>
-                  <option value="disabled">Disabled</option>
-                </select>
-              </div>
+              {selectedNode.type === "action" && (
+                <div className="nf-field">
+                  <label>Action Type (data.action)</label>
+                  <select
+                    value={selectedNode.data.action || "send_alert"}
+                    onChange={(e) => updateSelectedNode("action", e.target.value)}
+                  >
+                    {SUPPORTED_ACTIONS.map((act) => (
+                      <option key={act} value={act}>{act}</option>
+                    ))}
+                  </select>
+                </div>
+              )}
 
               <button className="nf-btn nf-btn-danger" onClick={deleteSelectedNode}>
                 Delete Selected Node
@@ -716,7 +667,7 @@ export default function RuleBuilder() {
             </>
           ) : (
             <p style={{ fontSize: 13, color: "#64748b" }}>
-              Select any node on the canvas to edit or delete it.
+              Select any Trigger, Condition, or Action node on the canvas to edit it.
             </p>
           )}
         </aside>
@@ -734,9 +685,7 @@ export default function RuleBuilder() {
         />
 
         {showJson && (
-          <pre className="nf-json">
-            {JSON.stringify(backendPayload, null, 2)}
-          </pre>
+          <pre className="nf-json">{JSON.stringify(backendPayload, null, 2)}</pre>
         )}
       </section>
     </main>
