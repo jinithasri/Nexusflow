@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ReactFlow,
   Background,
@@ -31,7 +31,20 @@ const FIELD_DEFAULTS = {
   vibration: { label: "Vibration", unit: "mm/s", value: 6, sample: 7.2 },
 };
 
+const VALID_NODE_TYPES = new Set(["trigger", "condition", "action"]);
 const SUPPORTED_ACTIONS = ["send_alert", "log_event", "update_result"];
+const TERMINAL_BACKEND_STATUSES = new Set(["COMPLETED", "FAILED", "STOPPED"]);
+
+function mapBackendStatusToUi(rawStatus) {
+  if (typeof rawStatus !== "string") return null;
+  const upper = rawStatus.toUpperCase();
+  if (upper === "RUNNING") return "running";
+  if (upper === "COMPLETED") return "success";
+  if (upper === "FAILED") return "failed";
+  if (upper === "STOPPED") return "stopped";
+  if (upper === "CREATED" || upper === "COMPILED") return "pending";
+  return null;
+}
 
 function TriggerNode({ data = {} }) {
   return (
@@ -159,15 +172,74 @@ function evaluateCondition(reading, operator, value) {
   }
 }
 
+function validateGraphBeforeSerialize(name, nodes, edges) {
+  const errors = [];
+  if (!name || !name.trim()) errors.push("Workflow name is required.");
+  if (!Array.isArray(nodes) || nodes.length === 0) errors.push("At least one node is required.");
+
+  const nodeIds = new Set();
+  let triggerCount = 0;
+  let actionCount = 0;
+
+  for (const node of nodes) {
+    if (!node?.id || typeof node.id !== "string") {
+      errors.push("Every node must have a valid string ID.");
+      continue;
+    }
+    if (nodeIds.has(node.id)) errors.push(`Duplicate node ID: ${node.id}`);
+    nodeIds.add(node.id);
+
+    if (!VALID_NODE_TYPES.has(node.type)) {
+      errors.push(`Unsupported node type "${node.type}" on node ${node.id}.`);
+      continue;
+    }
+
+    if (node.type === "trigger") {
+      triggerCount += 1;
+      if (!node.data?.event || !String(node.data.event).trim()) {
+        errors.push(`Trigger node "${node.id}" requires an event name.`);
+      }
+    } else if (node.type === "condition") {
+      if (!node.data?.field || !String(node.data.field).trim()) {
+        errors.push(`Condition node "${node.id}" requires a field.`);
+      }
+      if (!Number.isFinite(Number(node.data?.value))) {
+        errors.push(`Condition node "${node.id}" requires a finite numeric value.`);
+      }
+    } else if (node.type === "action") {
+      actionCount += 1;
+      if (!SUPPORTED_ACTIONS.includes(node.data?.action)) {
+        errors.push(`Action node "${node.id}" has unsupported action "${node.data?.action}".`);
+      }
+    }
+  }
+
+  if (triggerCount === 0) errors.push("Workflow must include at least one Trigger node.");
+  if (actionCount === 0) errors.push("Workflow must include at least one Action node.");
+
+  for (const edge of edges) {
+    if (!nodeIds.has(edge.source) || !nodeIds.has(edge.target)) {
+      errors.push(`Edge "${edge.id}" references a missing source or target node.`);
+    }
+  }
+
+  return errors;
+}
+
 function serializeWorkflowGraph(name, nodes, edges) {
   const cleanNodes = nodes.map((node) => {
+    const pos = node.position
+      ? { x: Math.round(node.position.x), y: Math.round(node.position.y) }
+      : { x: 0, y: 0 };
+
     if (node.type === "trigger") {
       return {
         id: node.id,
         type: "trigger",
+        position: pos,
         data: {
-          event: node.data.event || "sensor_data",
-          label: node.data.label || "Sensor Trigger",
+          event: String(node.data?.event || "sensor_data").trim(),
+          label: node.data?.label || "Sensor Trigger",
         },
       };
     }
@@ -175,21 +247,23 @@ function serializeWorkflowGraph(name, nodes, edges) {
       return {
         id: node.id,
         type: "condition",
+        position: pos,
         data: {
-          field: String(node.data.field || "temperature").toLowerCase(),
-          operator: node.data.operator || ">",
-          value: Number(node.data.value ?? 0),
-          label: node.data.label || "Condition",
+          field: String(node.data?.field || "temperature").trim().toLowerCase(),
+          operator: node.data?.operator || ">",
+          value: Number(node.data?.value ?? 0),
+          label: node.data?.label || "Condition",
         },
       };
     }
     return {
       id: node.id,
       type: "action",
+      position: pos,
       data: {
-        action: node.data.action || "send_alert",
-        params: node.data.params || {},
-        label: node.data.label || "Action",
+        action: node.data?.action || "send_alert",
+        params: node.data?.params || {},
+        label: node.data?.label || "Action",
       },
     };
   });
@@ -201,7 +275,57 @@ function serializeWorkflowGraph(name, nodes, edges) {
     ...(edge.sourceHandle ? { sourceHandle: edge.sourceHandle } : {}),
   }));
 
-  return { name, nodes: cleanNodes, edges: cleanEdges };
+  return { name: name.trim(), nodes: cleanNodes, edges: cleanEdges };
+}
+
+function simulateGraphConnectivity(nodes, edges, simField, simValue, simActive) {
+  const activeEdgeIds = new Set();
+  const reachedActions = [];
+  if (!simActive) return { activeEdgeIds, reachedActions };
+
+  const nodeMap = new Map(nodes.map((n) => [n.id, n]));
+  const outgoing = new Map();
+  edges.forEach((edge) => {
+    if (!outgoing.has(edge.source)) outgoing.set(edge.source, []);
+    outgoing.get(edge.source).push(edge);
+  });
+
+  const queue = nodes.filter((n) => n.type === "trigger").map((n) => n.id);
+  const visited = new Set();
+
+  while (queue.length > 0) {
+    const currentId = queue.shift();
+    if (visited.has(currentId)) continue;
+    visited.add(currentId);
+
+    const node = nodeMap.get(currentId);
+    if (!node) continue;
+
+    if (node.type === "action") {
+      reachedActions.push(node.data?.label || node.id);
+      continue;
+    }
+
+    const nextEdges = outgoing.get(currentId) || [];
+    if (node.type === "trigger") {
+      nextEdges.forEach((edge) => {
+        activeEdgeIds.add(edge.id);
+        queue.push(edge.target);
+      });
+    } else if (node.type === "condition") {
+      if (String(node.data?.field || "").toLowerCase() !== simField) continue;
+      const matched = evaluateCondition(Number(simValue), node.data?.operator, Number(node.data?.value));
+      nextEdges.forEach((edge) => {
+        const branch = edge.sourceHandle === "false" ? "false" : "true";
+        if ((matched && branch === "true") || (!matched && branch === "false")) {
+          activeEdgeIds.add(edge.id);
+          queue.push(edge.target);
+        }
+      });
+    }
+  }
+
+  return { activeEdgeIds, reachedActions };
 }
 
 export default function RuleBuilder() {
@@ -223,6 +347,9 @@ export default function RuleBuilder() {
   const [execLogs, setExecLogs] = useState([]);
   const [busy, setBusy] = useState(false);
 
+  const pollingInFlightRef = useRef(false);
+  const pollTimerRef = useRef(null);
+
   const nodeTypes = useMemo(
     () => ({ trigger: TriggerNode, condition: RuleNode, action: ActionNode }),
     []
@@ -235,78 +362,123 @@ export default function RuleBuilder() {
     setExecLogs((prev) => [{ timestamp, level, message }, ...prev].slice(0, 40));
   }, []);
 
-  const syncExecutionFromBackend = useCallback(async (id) => {
-    if (!id) return;
-    try {
-      const [execRes, logsRes] = await Promise.all([
-        getExecutionById(id),
-        getExecutionLogs(id),
-      ]);
-      const backendStatus = (execRes?.data?.status || execRes?.status || "").toLowerCase();
-      if (backendStatus) {
-        setExecStatus(backendStatus === "completed" ? "success" : backendStatus);
-      }
-      const backendLogs = Array.isArray(logsRes?.data) ? logsRes.data : [];
-      if (backendLogs.length > 0) {
-        setExecLogs(
-          backendLogs
-            .slice()
-            .reverse()
-            .map((entry) => ({
-              timestamp: entry.at
-                ? new Date(entry.at).toLocaleTimeString([], { hour12: false })
-                : "BACKEND",
-              level: entry.level || "info",
-              message: entry.message || JSON.stringify(entry),
-            }))
-        );
-      }
-    } catch {
-      // Preserve last known state if backend polling fails temporarily
+  const stopPolling = useCallback(() => {
+    if (pollTimerRef.current) {
+      clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
     }
   }, []);
 
-  useEffect(() => {
-    if (!executionId || execStatus !== "running") return undefined;
-    syncExecutionFromBackend(executionId);
-    const timer = setInterval(() => syncExecutionFromBackend(executionId), 3000);
-    return () => clearInterval(timer);
-  }, [executionId, execStatus, syncExecutionFromBackend]);
+  const syncExecutionFromBackend = useCallback(
+    async (id) => {
+      if (!id || pollingInFlightRef.current) return null;
+      pollingInFlightRef.current = true;
+      try {
+        const [execRes, logsRes] = await Promise.all([
+          getExecutionById(id),
+          getExecutionLogs(id),
+        ]);
 
-  const conditionResults = useMemo(() => {
-    const map = new Map();
-    if (!simActive) return map;
-    nodes.forEach((n) => {
-      if (n.type === "condition" && n.data.field === simField) {
-        map.set(n.id, evaluateCondition(Number(simValue), n.data.operator, Number(n.data.value)));
+        const rawStatus = execRes?.data?.status;
+        const mappedStatus = mapBackendStatusToUi(rawStatus);
+        if (mappedStatus) {
+          setExecStatus(mappedStatus);
+        }
+
+        const backendLogs = Array.isArray(logsRes?.data) ? logsRes.data : [];
+        if (backendLogs.length > 0) {
+          setExecLogs(
+            backendLogs
+              .slice()
+              .reverse()
+              .map((entry) => ({
+                timestamp: entry.at
+                  ? new Date(entry.at).toLocaleTimeString([], { hour12: false })
+                  : "BACKEND",
+                level: entry.level || "info",
+                message: entry.message || JSON.stringify(entry),
+              }))
+          );
+        }
+
+        if (rawStatus && TERMINAL_BACKEND_STATUSES.has(rawStatus.toUpperCase())) {
+          stopPolling();
+        }
+        return rawStatus || null;
+      } catch (err) {
+        appendLog(`Execution polling error: ${err.message}`, "error");
+        return null;
+      } finally {
+        pollingInFlightRef.current = false;
       }
-    });
-    return map;
-  }, [nodes, simActive, simField, simValue]);
+    },
+    [appendLog, stopPolling]
+  );
+
+  useEffect(() => {
+    if (!executionId || execStatus !== "running") {
+      stopPolling();
+      return undefined;
+    }
+
+    let cancelled = false;
+    const pollLoop = async () => {
+      if (cancelled) return;
+      const rawStatus = await syncExecutionFromBackend(executionId);
+      if (cancelled) return;
+      if (rawStatus && TERMINAL_BACKEND_STATUSES.has(rawStatus.toUpperCase())) {
+        return;
+      }
+      pollTimerRef.current = setTimeout(pollLoop, 3000);
+    };
+
+    pollLoop();
+    return () => {
+      cancelled = true;
+      stopPolling();
+    };
+  }, [executionId, execStatus, syncExecutionFromBackend, stopPolling]);
+
+  const simulation = useMemo(
+    () => simulateGraphConnectivity(nodes, edges, simField, simValue, simActive),
+    [nodes, edges, simField, simValue, simActive]
+  );
 
   const styledEdges = useMemo(
     () =>
       edges.map((edge) => {
+        const isTraversed = simulation.activeEdgeIds.has(edge.id);
         const branch = edge.sourceHandle === "false" ? "false" : "true";
-        const condMatch = conditionResults.get(edge.source);
-        const isActiveBranch =
-          simActive &&
-          condMatch !== undefined &&
-          ((condMatch && branch === "true") || (!condMatch && branch === "false"));
-
         return {
           ...edge,
-          animated: true,
+          animated: simActive && isTraversed,
           label: edge.sourceHandle ? edge.sourceHandle.toUpperCase() : undefined,
-          style: isActiveBranch
-            ? {
-                stroke: branch === "true" ? "#15803d" : "#dc2626",
-                strokeWidth: 3.2,
-              }
-            : { stroke: "#2563eb", strokeWidth: 2 },
+          style: isTraversed
+            ? { stroke: branch === "false" ? "#dc2626" : "#15803d", strokeWidth: 3.2 }
+            : { stroke: "#94a3b8", strokeWidth: 2 },
         };
       }),
-    [edges, simActive, conditionResults]
+    [edges, simActive, simulation.activeEdgeIds]
+  );
+
+  const handleNodesChange = useCallback(
+    (changes) => {
+      onNodesChange(changes);
+      if (changes.some((c) => c.type !== "select" && c.type !== "dimensions")) {
+        setIsDirty(true);
+      }
+    },
+    [onNodesChange]
+  );
+
+  const handleEdgesChange = useCallback(
+    (changes) => {
+      onEdgesChange(changes);
+      if (changes.some((c) => c.type !== "select")) {
+        setIsDirty(true);
+      }
+    },
+    [onEdgesChange]
   );
 
   const onConnect = useCallback(
@@ -361,21 +533,30 @@ export default function RuleBuilder() {
     setIsDirty(true);
   };
 
+  const validationErrors = useMemo(
+    () => validateGraphBeforeSerialize(workflowName, nodes, edges),
+    [workflowName, nodes, edges]
+  );
+
   const backendPayload = useMemo(
     () => serializeWorkflowGraph(workflowName, nodes, edges),
     [workflowName, nodes, edges]
   );
 
   const syncWorkflowToBackend = async () => {
+    if (validationErrors.length > 0) {
+      throw new Error(validationErrors.join(" "));
+    }
     if (savedWorkflowId && !isDirty) return savedWorkflowId;
     if (savedWorkflowId && isDirty) {
       await updateWorkflow(savedWorkflowId, backendPayload);
       setIsDirty(false);
-      appendLog(`Updated workflow ${savedWorkflowId} in backend`);
+      appendLog(`Updated workflow ${savedWorkflowId} via PUT /api/workflows/${savedWorkflowId}`);
       return savedWorkflowId;
     }
     const res = await saveWorkflow(backendPayload);
-    const id = res?.data?.id || res?.id;
+    const id = res?.data?.id;
+    if (!id) throw new Error("Backend did not return a workflow ID.");
     setSavedWorkflowId(id);
     setIsDirty(false);
     appendLog(`Saved new workflow to backend (id: ${id})`);
@@ -403,10 +584,12 @@ export default function RuleBuilder() {
     try {
       const id = await syncWorkflowToBackend();
       const res = await startExecution(id);
-      const execId = res?.data?.id || res?.id;
+      const execId = res?.data?.id;
+      const mapped = mapBackendStatusToUi(res?.data?.status) || "running";
+      if (!execId) throw new Error("Backend did not return an execution ID.");
       setExecutionId(execId);
-      setExecStatus("running");
-      appendLog(`Started backend execution (id: ${execId})`);
+      setExecStatus(mapped);
+      appendLog(`Started execution (id: ${execId}, status: ${res?.data?.status || "RUNNING"})`);
       await syncExecutionFromBackend(execId);
     } catch (err) {
       setExecStatus("failed");
@@ -418,18 +601,25 @@ export default function RuleBuilder() {
 
   const handleStop = async () => {
     if (!executionId) {
-      setExecStatus("stopped");
-      appendLog("Execution stopped.", "warn");
+      appendLog("No active backend execution to stop.", "warn");
       return;
     }
     setBusy(true);
     try {
-      await stopExecution(executionId);
+      const res = await stopExecution(executionId);
+      const rawStatus = res?.data?.status;
+      const mapped = mapBackendStatusToUi(rawStatus);
+      if (mapped) {
+        setExecStatus(mapped);
+      }
+      appendLog(`Stop response from backend: ${rawStatus || "unknown"}`, "warn");
       await syncExecutionFromBackend(executionId);
-      setExecStatus("stopped");
-      setExecutionId(null);
+      if (rawStatus && TERMINAL_BACKEND_STATUSES.has(rawStatus.toUpperCase())) {
+        stopPolling();
+        setExecutionId(null);
+      }
     } catch (err) {
-      appendLog(`Stop failed: ${err.message}`, "error");
+      appendLog(`Stop execution failed: ${err.message}`, "error");
     } finally {
       setBusy(false);
     }
@@ -453,13 +643,19 @@ export default function RuleBuilder() {
     }
   };
 
-  const copyWorkflowJson = () => {
-    navigator.clipboard?.writeText(JSON.stringify(backendPayload, null, 2));
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1800);
+  const copyWorkflowJson = async () => {
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error("Clipboard API unavailable in this browser context.");
+      }
+      await navigator.clipboard.writeText(JSON.stringify(backendPayload, null, 2));
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    } catch (err) {
+      setCopied(false);
+      appendLog(`Clipboard copy failed: ${err.message}`, "error");
+    }
   };
-
-  const matchedCount = [...conditionResults.values()].filter(Boolean).length;
 
   return (
     <main className="nf-rb">
@@ -495,7 +691,7 @@ export default function RuleBuilder() {
       <header className="nf-topbar">
         <div>
           <h1>NexusFlow Visual Rule Engine</h1>
-          <p>Exact React Flow graph serialization with TRUE/FALSE branching &amp; live RxJS execution</p>
+          <p>Graph-validated React Flow pipelines with TRUE/FALSE branching &amp; live RxJS execution</p>
         </div>
         <div className="nf-actions">
           <button className="nf-btn" onClick={() => loadPreset("turbine")}>Preset: Turbine Branching</button>
@@ -516,7 +712,7 @@ export default function RuleBuilder() {
 
       <section className="nf-simbar">
         <div className="nf-sim-controls">
-          <strong>Event Tester:</strong>
+          <strong>Simulator &amp; Event Tester:</strong>
           <select
             value={simField}
             onChange={(e) => {
@@ -536,13 +732,26 @@ export default function RuleBuilder() {
             style={{ width: 90 }}
           />
           <span>{FIELD_DEFAULTS[simField].unit}</span>
+          <label style={{ display: "flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              checked={simActive}
+              onChange={(e) => setSimActive(e.target.checked)}
+            />
+            Simulate Path
+          </label>
           <button className="nf-btn nf-btn-primary" disabled={busy} onClick={handleDispatchLiveEvent}>
             Send Live Event (/api/events)
           </button>
         </div>
 
-        <span className={`nf-pill ${matchedCount > 0 ? "nf-pill-alert" : "nf-pill-idle"}`}>
-          {isDirty ? "● Unsaved Graph Changes" : "● Synced with Backend"} | {matchedCount} TRUE Match
+        <span className={`nf-pill ${simulation.reachedActions.length > 0 ? "nf-pill-alert" : "nf-pill-idle"}`}>
+          {isDirty ? "● Unsaved Changes" : "● Synced"} |{" "}
+          {simActive
+            ? simulation.reachedActions.length > 0
+              ? `Reached: ${simulation.reachedActions.join(", ")}`
+              : "No Action Reached"
+            : "Simulation Paused"}
         </span>
       </section>
 
@@ -552,14 +761,8 @@ export default function RuleBuilder() {
             nodes={nodes}
             edges={styledEdges}
             nodeTypes={nodeTypes}
-            onNodesChange={(changes) => {
-              onNodesChange(changes);
-              if (changes.some((c) => c.type === "remove")) setIsDirty(true);
-            }}
-            onEdgesChange={(changes) => {
-              onEdgesChange(changes);
-              if (changes.some((c) => c.type === "remove")) setIsDirty(true);
-            }}
+            onNodesChange={handleNodesChange}
+            onEdgesChange={handleEdgesChange}
             onConnect={onConnect}
             onNodeClick={(_, node) => setSelectedNodeId(node.id)}
             fitView
@@ -615,79 +818,4 @@ export default function RuleBuilder() {
                       value={selectedNode.data.field || "temperature"}
                       onChange={(e) => updateSelectedNode("field", e.target.value)}
                     >
-                      {Object.entries(FIELD_DEFAULTS).map(([key, item]) => (
-                        <option key={key} value={key}>{item.label} ({key})</option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div className="nf-field">
-                    <label>Operator (data.operator)</label>
-                    <select
-                      value={selectedNode.data.operator || ">"}
-                      onChange={(e) => updateSelectedNode("operator", e.target.value)}
-                    >
-                      <option value=">">&gt;</option>
-                      <option value=">=">&gt;=</option>
-                      <option value="<">&lt;</option>
-                      <option value="<=">&lt;=</option>
-                      <option value="==">==</option>
-                      <option value="!=">!=</option>
-                    </select>
-                  </div>
-
-                  <div className="nf-field">
-                    <label>Threshold Value (data.value)</label>
-                    <input
-                      type="number"
-                      value={selectedNode.data.value ?? 0}
-                      onChange={(e) => updateSelectedNode("value", Number(e.target.value))}
-                    />
-                  </div>
-                </>
-              )}
-
-              {selectedNode.type === "action" && (
-                <div className="nf-field">
-                  <label>Action Type (data.action)</label>
-                  <select
-                    value={selectedNode.data.action || "send_alert"}
-                    onChange={(e) => updateSelectedNode("action", e.target.value)}
-                  >
-                    {SUPPORTED_ACTIONS.map((act) => (
-                      <option key={act} value={act}>{act}</option>
-                    ))}
-                  </select>
-                </div>
-              )}
-
-              <button className="nf-btn nf-btn-danger" onClick={deleteSelectedNode}>
-                Delete Selected Node
-              </button>
-            </>
-          ) : (
-            <p style={{ fontSize: 13, color: "#64748b" }}>
-              Select any Trigger, Condition, or Action node on the canvas to edit it.
-            </p>
-          )}
-        </aside>
-      </div>
-
-      <section className="nf-bottom">
-        <WorkflowExecutionPanel
-          workflowName={workflowName}
-          status={execStatus}
-          logs={execLogs}
-          disabled={busy}
-          onCompile={handleCompile}
-          onExecute={handleExecute}
-          onStop={handleStop}
-        />
-
-        {showJson && (
-          <pre className="nf-json">{JSON.stringify(backendPayload, null, 2)}</pre>
-        )}
-      </section>
-    </main>
-  );
-}
+                      {Object.entries(FIELD_DEFAULTS).map((

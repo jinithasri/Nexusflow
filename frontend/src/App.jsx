@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import Dashboard from "./pages/Dashboard";
 import RuleBuilder from "./pages/RuleBuilder";
 import Alerts from "./pages/Alerts";
@@ -6,37 +6,55 @@ import TelemetryChart from "./components/TelemetryChart";
 import DeviceCard from "./components/DeviceCard";
 import DeviceFilterBar from "./components/DeviceFilterBar";
 import DeviceRegistrationModal from "./components/DeviceRegistrationModal";
-import { checkBackendHealth, sendTelemetry } from "./services/api";
+import { checkBackendHealth, getDevices, sendTelemetry } from "./services/api";
 
-const INITIAL_DEVICES = [
-  { name: "Turbine Sensor A1", deviceId: "turbine-001", type: "Temperature", value: 82.4, unit: "°C", status: "online", location: "Production Floor" },
-  { name: "Storage Humidity B2", deviceId: "storage-002", type: "Humidity", value: 64.0, unit: "%", status: "online", location: "Storage Room" },
-  { name: "Pipeline Pressure C3", deviceId: "pipeline-003", type: "Pressure", value: 8.2, unit: "bar", status: "offline", location: "Pipeline Unit" },
-  { name: "Motor Vibration D4", deviceId: "motor-004", type: "Vibration", value: 5.6, unit: "mm/s", status: "online", location: "Motor Section" },
+const FALLBACK_DEVICES = [
+  { name: "turbine-001", deviceId: "turbine-001", sensorType: "Temperature", type: "Temperature", value: 82.4, unit: "°C", status: "online" },
+  { name: "storage-002", deviceId: "storage-002", sensorType: "Humidity", type: "Humidity", value: 64.0, unit: "%", status: "online" },
+  { name: "pipeline-003", deviceId: "pipeline-003", sensorType: "Pressure", type: "Pressure", value: 8.2, unit: "bar", status: "offline" },
+  { name: "motor-004", deviceId: "motor-004", sensorType: "Vibration", type: "Vibration", value: 5.6, unit: "mm/s", status: "online" },
 ];
-
-const UNIT_BY_TYPE = {
-  Temperature: "°C",
-  Humidity: "%",
-  Pressure: "bar",
-  Vibration: "mm/s",
-};
 
 export default function App() {
   const [activeTab, setActiveTab] = useState("dashboard");
   const [apiOnline, setApiOnline] = useState(false);
 
-  const [devices, setDevices] = useState(INITIAL_DEVICES);
+  const [devices, setDevices] = useState(FALLBACK_DEVICES);
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedType, setSelectedType] = useState("All");
   const [selectedStatus, setSelectedStatus] = useState("All");
   const [isRegisterOpen, setIsRegisterOpen] = useState(false);
 
+  const refreshDevices = useCallback(async () => {
+    try {
+      const res = await getDevices();
+      const rows = Array.isArray(res?.data) ? res.data : [];
+      if (rows.length > 0) {
+        setDevices(
+          rows.map((d) => ({
+            name: d.deviceId,
+            deviceId: d.deviceId,
+            sensorType: d.sensorType || "Sensor",
+            type: d.sensorType || "Sensor",
+            value: Number(d.value ?? d.latestValue ?? 0),
+            unit: d.unit || "",
+            status: (d.status || "offline").toLowerCase(),
+          }))
+        );
+      }
+    } catch {
+      // Keep fallback devices when backend is offline
+    }
+  }, []);
+
   useEffect(() => {
     checkBackendHealth()
-      .then(() => setApiOnline(true))
+      .then(() => {
+        setApiOnline(true);
+        refreshDevices();
+      })
       .catch(() => setApiOnline(false));
-  }, []);
+  }, [refreshDevices]);
 
   const filteredDevices = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -44,9 +62,10 @@ export default function App() {
       const matchesQuery =
         !q ||
         dev.deviceId.toLowerCase().includes(q) ||
-        dev.name.toLowerCase().includes(q) ||
-        (dev.location || "").toLowerCase().includes(q);
-      const matchesType = selectedType === "All" || dev.type === selectedType;
+        dev.type.toLowerCase().includes(q);
+      const matchesType =
+        selectedType === "All" ||
+        dev.type.toLowerCase() === selectedType.toLowerCase();
       const matchesStatus =
         selectedStatus === "All" ||
         dev.status.toLowerCase() === selectedStatus.toLowerCase();
@@ -54,33 +73,25 @@ export default function App() {
     });
   }, [devices, searchQuery, selectedType, selectedStatus]);
 
-  const handleRegisterDevice = async (newDevice) => {
-    const unit = UNIT_BY_TYPE[newDevice.deviceType] || "";
-    const defaultValue = newDevice.deviceType === "Temperature" ? 28.5 : 50.0;
-    const cardItem = {
-      name: newDevice.deviceName,
-      deviceId: newDevice.deviceId,
-      type: newDevice.deviceType,
-      value: defaultValue,
-      unit,
-      status: newDevice.status,
-      location: newDevice.location,
-    };
-
-    setDevices((prev) => [cardItem, ...prev]);
-
+  const handleRegisterTelemetry = async (telemetryRecord) => {
     if (apiOnline) {
-      try {
-        await sendTelemetry({
-          deviceId: cardItem.deviceId,
-          sensorType: cardItem.type,
-          value: cardItem.value,
-          unit: cardItem.unit,
-        });
-      } catch {
-        // Keep device visible in UI even if backend telemetry call fails
-      }
+      await sendTelemetry(telemetryRecord);
+      await refreshDevices();
+      return;
     }
+
+    setDevices((prev) => [
+      {
+        name: telemetryRecord.deviceId,
+        deviceId: telemetryRecord.deviceId,
+        sensorType: telemetryRecord.sensorType,
+        type: telemetryRecord.sensorType,
+        value: telemetryRecord.value,
+        unit: telemetryRecord.unit,
+        status: "online",
+      },
+      ...prev.filter((d) => d.deviceId !== telemetryRecord.deviceId),
+    ]);
   };
 
   return (
@@ -142,7 +153,7 @@ export default function App() {
         <div>
           <Dashboard />
           <section style={{ padding: "0 32px 28px" }}>
-            <TelemetryChart initialSensor="temperature" />
+            <TelemetryChart devices={devices} />
           </section>
           <section style={{ padding: "0 32px 36px" }}>
             <DeviceFilterBar
@@ -174,7 +185,7 @@ export default function App() {
       <DeviceRegistrationModal
         isOpen={isRegisterOpen}
         onClose={() => setIsRegisterOpen(false)}
-        onRegister={handleRegisterDevice}
+        onRegister={handleRegisterTelemetry}
       />
     </div>
   );
