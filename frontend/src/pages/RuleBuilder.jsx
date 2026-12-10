@@ -211,6 +211,7 @@ export default function RuleBuilder() {
   const [busy, setBusy] = useState(false);
 
   const inFlightRef = useRef(false);
+  const executeInFlightRef = useRef(false);
   const timerRef = useRef(null);
 
   const nodeTypes = useMemo(() => ({ trigger: TriggerNode, condition: RuleNode, action: ActionNode }), []);
@@ -369,21 +370,33 @@ export default function RuleBuilder() {
   };
 
   const handleExecute = async () => {
-    setBusy(true);
-    try {
-      const id = await syncWorkflow();
-      const res = await startExecution(id);
-      const execId = res?.data?.id;
-      if (!execId) throw new Error("Backend did not return execution ID.");
-      setExecutionId(execId);
-      setExecStatus(mapBackendStatus(res?.data?.status) || "running");
-      appendLog(`Execution started (id: ${execId}, status: ${res?.data?.status})`);
-      await syncExecution(execId);
-    } catch (err) {
-      setExecStatus("failed");
-      appendLog(`Execution failed: ${err.message}`, "error");
-    } finally { setBusy(false); }
-  };
+  if (executeInFlightRef.current) return;
+
+  executeInFlightRef.current = true;
+  setBusy(true);
+
+  try {
+    const id = await syncWorkflow();
+    const res = await startExecution(id);
+    const execId = res?.data?.id;
+
+    if (!execId) {
+      throw new Error("Backend did not return execution ID.");
+    }
+
+    setExecutionId(execId);
+    setExecStatus(mapBackendStatus(res?.data?.status) || "running");
+
+    appendLog(`Execution started (id: ${execId})`);
+    await syncExecution(execId);
+  } catch (err) {
+    setExecStatus("failed");
+    appendLog(`Execution failed: ${err.message}`, "error");
+  } finally {
+    executeInFlightRef.current = false;
+    setBusy(false);
+  }
+};
 
   const handleStop = async () => {
     if (!executionId) { appendLog("No active execution to stop.", "warn"); return; }
