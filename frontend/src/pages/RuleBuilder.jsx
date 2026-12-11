@@ -16,8 +16,10 @@ import WorkflowExecutionPanel from "../components/WorkflowExecutionPanel";
 import {
   saveWorkflow,
   updateWorkflow,
+  getWorkflows,
   compileWorkflow,
   startExecution,
+  listExecutions,
   stopExecution,
   getExecutionById,
   getExecutionLogs,
@@ -204,6 +206,8 @@ export default function RuleBuilder() {
   const [simActive, setSimActive] = useState(true);
 
   const [savedWorkflowId, setSavedWorkflowId] = useState(null);
+  const [savedWorkflows, setSavedWorkflows] = useState([]);
+const [loadingWorkflows, setLoadingWorkflows] = useState(false);
   const [isDirty, setIsDirty] = useState(true);
   const [executionId, setExecutionId] = useState(null);
   const [execStatus, setExecStatus] = useState("pending");
@@ -228,6 +232,21 @@ export default function RuleBuilder() {
       timerRef.current = null;
     }
   }, []);
+
+  const fetchSavedWorkflows = useCallback(async () => {
+  setLoadingWorkflows(true);
+
+  try {
+    const res = await getWorkflows();
+    const workflows = Array.isArray(res?.data) ? res.data : [];
+
+    setSavedWorkflows(workflows);
+  } catch (err) {
+    appendLog(`Failed to load saved workflows: ${err.message}`, "error");
+  } finally {
+    setLoadingWorkflows(false);
+  }
+}, [appendLog]);
 
   const syncExecution = useCallback(async (id) => {
     if (!id || inFlightRef.current) return null;
@@ -270,6 +289,10 @@ export default function RuleBuilder() {
     loop();
     return () => { cancelled = true; clearPoll(); };
   }, [executionId, execStatus, syncExecution, clearPoll]);
+
+  useEffect(() => {
+  fetchSavedWorkflows();
+}, [fetchSavedWorkflows]);
 
   const sim = useMemo(() => simulateGraph(nodes, edges, simField, simValue, simActive), [nodes, edges, simField, simValue, simActive]);
 
@@ -472,6 +495,24 @@ export default function RuleBuilder() {
         <div className="nf-acts">
           <button className="nf-btn" onClick={() => loadPreset("turbine")}>Preset: Turbine</button>
           <button className="nf-btn" onClick={() => loadPreset("motor")}>Preset: Motor</button>
+          <select
+  className="nf-btn"
+  defaultValue=""
+  disabled={loadingWorkflows}
+  
+
+
+>
+  <option value="">
+    {loadingWorkflows ? "Loading workflows..." : "Open Saved Workflow"}
+  </option>
+
+  {savedWorkflows.map((workflow) => (
+    <option key={workflow.id} value={workflow.id}>
+      {workflow.name} ({workflow.id.slice(0, 8)})
+    </option>
+  ))}
+</select>
           <button className="nf-btn" onClick={() => addNode("trigger")}>+ Trigger</button>
           <button className="nf-btn nf-btn-p" onClick={() => addNode("condition")}>+ Condition</button>
           <button className="nf-btn" onClick={() => addNode("action")}>+ Action</button>
