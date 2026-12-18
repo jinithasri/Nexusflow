@@ -1,27 +1,98 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import Dashboard from "./pages/Dashboard";
 import RuleBuilder from "./pages/RuleBuilder";
 import Alerts from "./pages/Alerts";
 import TelemetryChart from "./components/TelemetryChart";
 import DeviceCard from "./components/DeviceCard";
-import { checkBackendHealth } from "./services/api";
+import DeviceFilterBar from "./components/DeviceFilterBar";
+import DeviceRegistrationModal from "./components/DeviceRegistrationModal";
+import { checkBackendHealth, getDevices, sendTelemetry } from "./services/api";
 
-const FEATURED_DEVICES = [
-  { name: "Turbine Sensor A1", deviceId: "turbine-001", type: "Temperature", value: 82.4, unit: "°C", status: "online" },
-  { name: "Storage Humidity B2", deviceId: "storage-002", type: "Humidity", value: 64.0, unit: "%", status: "online" },
-  { name: "Pipeline Pressure C3", deviceId: "pipeline-003", type: "Pressure", value: 8.2, unit: "bar", status: "offline" },
-  { name: "Motor Vibration D4", deviceId: "motor-004", type: "Vibration", value: 5.6, unit: "mm/s", status: "online" },
+const FALLBACK_DEVICES = [
+  { name: "turbine-001", deviceId: "turbine-001", sensorType: "Temperature", type: "Temperature", value: 82.4, unit: "°C", status: "online" },
+  { name: "storage-002", deviceId: "storage-002", sensorType: "Humidity", type: "Humidity", value: 64.0, unit: "%", status: "online" },
+  { name: "pipeline-003", deviceId: "pipeline-003", sensorType: "Pressure", type: "Pressure", value: 8.2, unit: "bar", status: "offline" },
+  { name: "motor-004", deviceId: "motor-004", sensorType: "Vibration", type: "Vibration", value: 5.6, unit: "mm/s", status: "online" },
 ];
 
 export default function App() {
   const [activeTab, setActiveTab] = useState("dashboard");
   const [apiOnline, setApiOnline] = useState(false);
 
+  const [devices, setDevices] = useState(FALLBACK_DEVICES);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [selectedType, setSelectedType] = useState("All");
+  const [selectedStatus, setSelectedStatus] = useState("All");
+  const [isRegisterOpen, setIsRegisterOpen] = useState(false);
+
+  const refreshDevices = useCallback(async () => {
+    try {
+      const res = await getDevices();
+      const rows = Array.isArray(res?.data) ? res.data : [];
+      if (rows.length > 0) {
+        setDevices(
+          rows.map((d) => ({
+            name: d.deviceId,
+            deviceId: d.deviceId,
+            sensorType: d.sensorType || "Sensor",
+            type: d.sensorType || "Sensor",
+            value: Number(d.value ?? d.latestValue ?? 0),
+            unit: d.unit || "",
+            status: (d.status || "offline").toLowerCase(),
+          }))
+        );
+      }
+    } catch {
+      // Keep fallback devices when backend is offline
+    }
+  }, []);
+
   useEffect(() => {
     checkBackendHealth()
-      .then(() => setApiOnline(true))
+      .then(() => {
+        setApiOnline(true);
+        refreshDevices();
+      })
       .catch(() => setApiOnline(false));
-  }, []);
+  }, [refreshDevices]);
+
+  const filteredDevices = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return devices.filter((dev) => {
+      const matchesQuery =
+        !q ||
+        dev.deviceId.toLowerCase().includes(q) ||
+        dev.type.toLowerCase().includes(q);
+      const matchesType =
+        selectedType === "All" ||
+        dev.type.toLowerCase() === selectedType.toLowerCase();
+      const matchesStatus =
+        selectedStatus === "All" ||
+        dev.status.toLowerCase() === selectedStatus.toLowerCase();
+      return matchesQuery && matchesType && matchesStatus;
+    });
+  }, [devices, searchQuery, selectedType, selectedStatus]);
+
+  const handleRegisterTelemetry = async (telemetryRecord) => {
+    if (apiOnline) {
+      await sendTelemetry(telemetryRecord);
+      await refreshDevices();
+      return;
+    }
+
+    setDevices((prev) => [
+      {
+        name: telemetryRecord.deviceId,
+        deviceId: telemetryRecord.deviceId,
+        sensorType: telemetryRecord.sensorType,
+        type: telemetryRecord.sensorType,
+        value: telemetryRecord.value,
+        unit: telemetryRecord.unit,
+        status: "online",
+      },
+      ...prev.filter((d) => d.deviceId !== telemetryRecord.deviceId),
+    ]);
+  };
 
   return (
     <div style={{ minHeight: "100vh", background: "#f4f6fa", fontFamily: '"Segoe UI", Arial, sans-serif' }}>
@@ -82,23 +153,40 @@ export default function App() {
         <div>
           <Dashboard />
           <section style={{ padding: "0 32px 28px" }}>
-            <TelemetryChart initialSensor="temperature" />
+            <TelemetryChart devices={devices} />
           </section>
-          <section style={{
-            padding: "0 32px 36px",
-            display: "grid",
-            gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))",
-            gap: 16,
-          }}>
-            {FEATURED_DEVICES.map((dev) => (
-              <DeviceCard key={dev.deviceId} {...dev} />
-            ))}
+          <section style={{ padding: "0 32px 36px" }}>
+            <DeviceFilterBar
+              searchQuery={searchQuery}
+              onSearchChange={setSearchQuery}
+              selectedType={selectedType}
+              onTypeChange={setSelectedType}
+              selectedStatus={selectedStatus}
+              onStatusChange={setSelectedStatus}
+              totalMatched={filteredDevices.length}
+              onOpenRegister={() => setIsRegisterOpen(true)}
+            />
+            <div style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))",
+              gap: 16,
+            }}>
+              {filteredDevices.map((dev) => (
+                <DeviceCard key={dev.deviceId} {...dev} />
+              ))}
+            </div>
           </section>
         </div>
       )}
 
       {activeTab === "rules" && <RuleBuilder />}
       {activeTab === "alerts" && <Alerts />}
+
+      <DeviceRegistrationModal
+        isOpen={isRegisterOpen}
+        onClose={() => setIsRegisterOpen(false)}
+        onRegister={handleRegisterTelemetry}
+      />
     </div>
   );
 }
