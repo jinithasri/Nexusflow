@@ -69,9 +69,9 @@ async function startServer() {
 
     await startDispatcher();
 
-    server = app.listen(PORT, () => {
-      console.log(`NexusFlow server running on http://localhost:${PORT}`);
-    });
+    server = httpServer.listen(PORT, () => {
+  console.log(`NexusFlow server running on http://localhost:${PORT}`);
+});
   } catch (error) {
     console.error("Server startup failed:", error.message);
     await closeDB().catch(() => {});
@@ -87,13 +87,10 @@ async function shutdown() {
 
   try {
     if (server) {
-      await new Promise((resolve, reject) => {
-        server.close((error) => {
-          if (error) reject(error);
-          else resolve();
-        });
-      });
-    }
+  await new Promise((resolve) => {
+    io.close(resolve);
+  });
+}
 
     await stopDispatcher();
     await executionManager.stopAll();
