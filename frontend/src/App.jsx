@@ -7,6 +7,7 @@ import DeviceCard from "./components/DeviceCard";
 import DeviceFilterBar from "./components/DeviceFilterBar";
 import DeviceRegistrationModal from "./components/DeviceRegistrationModal";
 import { checkBackendHealth, getDevices, sendTelemetry } from "./services/api";
+import { socket, connectSocket, disconnectSocket } from "./services/socket";
 
 const FALLBACK_DEVICES = [
   { name: "turbine-001", deviceId: "turbine-001", sensorType: "Temperature", type: "Temperature", value: 82.4, unit: "°C", status: "online" },
@@ -55,7 +56,50 @@ export default function App() {
       })
       .catch(() => setApiOnline(false));
   }, [refreshDevices]);
+useEffect(() => {
+  connectSocket();
 
+  const handleTelemetryUpdate = (payload) => {
+    const records = Array.isArray(payload) ? payload : [payload];
+
+    console.log("Live telemetry received:", records);
+
+    setDevices((previousDevices) => {
+      const updatedDevices = [...previousDevices];
+
+      records.forEach((record) => {
+        const existingIndex = updatedDevices.findIndex(
+          (device) => device.deviceId === record.deviceId
+        );
+
+        const updatedDevice = {
+          name: record.deviceId,
+          deviceId: record.deviceId,
+          sensorType: record.sensorType,
+          type: record.sensorType,
+          value: Number(record.value),
+          unit: record.unit,
+          status: "online",
+        };
+
+        if (existingIndex >= 0) {
+          updatedDevices[existingIndex] = updatedDevice;
+        } else {
+          updatedDevices.unshift(updatedDevice);
+        }
+      });
+
+      return updatedDevices;
+    });
+  };
+
+  socket.on("telemetry:update", handleTelemetryUpdate);
+
+  return () => {
+    socket.off("telemetry:update", handleTelemetryUpdate);
+    disconnectSocket();
+  };
+}, []);
   const filteredDevices = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return devices.filter((dev) => {

@@ -1,7 +1,10 @@
 
 const express = require("express");
 const http = require("http");
-const { Server } = require("socket.io");
+const {
+  initializeSocket,
+  closeSocket,
+} = require("./services/socketService");
 const cors = require("cors");
 require("dotenv").config();
 
@@ -25,12 +28,7 @@ const {
 
 const app = express();
 const httpServer = http.createServer(app);
-const io = new Server(httpServer, {
-  cors: {
-    origin: "http://localhost:5173",
-    methods: ["GET", "POST"],
-  },
-});
+initializeSocket(httpServer);
 const PORT = process.env.PORT || 5000;
 
 let server;
@@ -68,7 +66,7 @@ console.log("Execution recovery completed:", recovery);
 // Start durable event delivery after workflow recovery.
 await startDispatcher();
 
-server = app.listen(PORT, () => {
+server = httpServer.listen(PORT, () => {
   console.log(`NexusFlow server running on http://localhost:${PORT}`);
 });
   } catch (error) {
@@ -87,15 +85,8 @@ async function shutdown() {
   console.log("Shutting down NexusFlow...");
 
   try {
-    // Stop accepting new HTTP requests.
-    if (server) {
-      await new Promise((resolve, reject) => {
-        server.close((error) => {
-          if (error) reject(error);
-          else resolve();
-        });
-      });
-    }
+  // Close Socket.IO and the underlying HTTP server.
+await closeSocket();
 
     // Stop the event dispatcher before shutting down workflow engines.
 await stopDispatcher();

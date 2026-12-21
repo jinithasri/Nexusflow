@@ -1,6 +1,6 @@
 const { getTelemetryCollection } = require("../config/database");
 const { enqueueEvent } = require("../workflow-engine/services/eventIngestion.service");
-
+const { broadcastTelemetry } = require("./socketService");
 // Persist telemetry events before sending them to the workflow engine.
 async function publishTelemetryEvent(record) {
   return enqueueEvent({
@@ -62,10 +62,18 @@ async function insertTelemetry(record) {
 
   await publishTelemetryEvent(document);
 
-  return {
+  const savedRecord = {
     insertedId: result.insertedId,
-    ...document,
+    deviceId: document.metadata.deviceId,
+    sensorType: document.metadata.sensorType,
+    value: document.value,
+    unit: document.metadata.unit,
+    timestamp: document.timestamp.toISOString(),
   };
+
+  broadcastTelemetry(savedRecord);
+
+  return savedRecord;
 }
 
 async function insertManyTelemetry(records) {
@@ -79,6 +87,16 @@ async function insertManyTelemetry(records) {
   for (const document of documents) {
   await publishTelemetryEvent(document);
 }
+
+broadcastTelemetry(
+  documents.map((document) => ({
+    deviceId: document.metadata.deviceId,
+    sensorType: document.metadata.sensorType,
+    value: document.value,
+    unit: document.metadata.unit,
+    timestamp: document.timestamp.toISOString(),
+  }))
+);
 
   return {
     insertedCount: result.insertedCount,
