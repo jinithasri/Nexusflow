@@ -427,3 +427,171 @@ test("stops processing events after an execution is stopped", async () => {
 
   assert.equal(updated.stats.eventsMatched, 0);
 });
+
+test("recovers a running execution using its existing ID", async () => {
+  const harness = createHarness();
+
+  const workflow = validWorkflow();
+
+  harness.executionRepository.records.set("execution-recovery-1", {
+    id: "execution-recovery-1",
+    workflowId: workflow.id,
+    workflowName: workflow.name,
+    status: EXECUTION_STATUS.RUNNING,
+    statusHistory: [{ status: EXECUTION_STATUS.RUNNING }],
+    result: {},
+    stats: {},
+    logCount: 0,
+  });
+
+  harness.executionRepository.findRunning = async () => [
+    await harness.executionRepository.findById("execution-recovery-1"),
+  ];
+
+  const recoveredWorkflowRepo = {
+    findById: async id => id === workflow.id ? workflow : undefined,
+  };
+
+  const manager = new ExecutionManager({
+    eventBus: harness.eventBus,
+    executionRepository: harness.executionRepository,
+    actionHandler: harness.actionHandler,
+    workflowRepository: recoveredWorkflowRepo,
+  });
+
+  const result = await manager.recoverRunning();
+
+  assert.equal(result.found, 1);
+  assert.deepEqual(result.recovered, ["execution-recovery-1"]);
+  assert.deepEqual(result.failed, []);
+  assert.equal(manager.activeCount, 1);
+
+  await manager.stop("execution-recovery-1");
+});
+
+test("marks recovery as failed when the original workflow is missing", async () => {
+  const harness = createHarness();
+
+  harness.executionRepository.records.set("execution-missing-workflow", {
+    id: "execution-missing-workflow",
+    workflowId: "missing-workflow",
+    status: EXECUTION_STATUS.RUNNING,
+    statusHistory: [{ status: EXECUTION_STATUS.RUNNING }],
+    result: {},
+    stats: {},
+    logCount: 0,
+  });
+
+  harness.executionRepository.findRunning = async () => [
+    await harness.executionRepository.findById("execution-missing-workflow"),
+  ];
+
+  const manager = new ExecutionManager({
+    eventBus: harness.eventBus,
+    executionRepository: harness.executionRepository,
+    actionHandler: harness.actionHandler,
+    workflowRepository: {
+      findById: async () => undefined,
+    },
+  });
+
+  const result = await manager.recoverRunning();
+
+  const execution = await manager.get("execution-missing-workflow");
+
+  assert.equal(result.found, 1);
+  assert.deepEqual(result.recovered, []);
+  assert.deepEqual(result.failed, ["execution-missing-workflow"]);
+  assert.equal(execution.status, EXECUTION_STATUS.FAILED);
+  assert.match(execution.error, /Recovery failed/);
+});
+
+test("marks recovery as failed when an action handler is unavailable", async () => {
+  const harness = createHarness();
+  const workflow = validWorkflow();
+
+  harness.executionRepository.records.set("execution-unsupported-action", {
+    id: "execution-unsupported-action",
+    workflowId: workflow.id,
+    status: EXECUTION_STATUS.RUNNING,
+    statusHistory: [{ status: EXECUTION_STATUS.RUNNING }],
+    result: {},
+    stats: {},
+    logCount: 0,
+  });
+
+  harness.executionRepository.findRunning = async () => [
+    await harness.executionRepository.findById("execution-unsupported-action"),
+  ];
+
+  harness.actionHandler.has = () => false;
+
+  const manager = new ExecutionManager({
+    eventBus: harness.eventBus,
+    executionRepository: harness.executionRepository,
+    actionHandler: harness.actionHandler,
+    workflowRepository: {
+      findById: async () => workflow,
+    },
+  });
+
+  const result = await manager.recoverRunning();
+
+  const execution = await manager.get("execution-unsupported-action");
+
+  assert.deepEqual(result.recovered, []);
+  assert.deepEqual(result.failed, ["execution-unsupported-action"]);
+  assert.equal(execution.status, EXECUTION_STATUS.FAILED);
+  assert.match(execution.error, /Unsupported action/);
+});
+
+test("continues recovering other executions when one recovery fails", async () => {
+  const harness = createHarness();
+  const workflow = validWorkflow();
+
+  const executions = [
+    {
+      id: "execution-bad",
+      workflowId: "missing-workflow",
+      status: EXECUTION_STATUS.RUNNING,
+      statusHistory: [{ status: EXECUTION_STATUS.RUNNING }],
+      result: {},
+      stats: {},
+      logCount: 0,
+    },
+    {
+      id: "execution-good",
+      workflowId: workflow.id,
+      status: EXECUTION_STATUS.RUNNING,
+      statusHistory: [{ status: EXECUTION_STATUS.RUNNING }],
+      result: {},
+      stats: {},
+      logCount: 0,
+    },
+  ];
+
+  for (const execution of executions) {
+    harness.executionRepository.records.set(execution.id, execution);
+  }
+
+  harness.executionRepository.findRunning = async () =>
+    executions.map(execution => structuredClone(execution));
+
+  const manager = new ExecutionManager({
+    eventBus: harness.eventBus,
+    executionRepository: harness.executionRepository,
+    actionHandler: harness.actionHandler,
+    workflowRepository: {
+      findById: async id => id === workflow.id ? workflow : undefined,
+    },
+  });
+
+  const result = await manager.recoverRunning();
+
+  assert.equal(result.found, 2);
+  assert.deepEqual(result.recovered, ["execution-good"]);
+  assert.deepEqual(result.failed, ["execution-bad"]);
+  assert.equal(manager.activeCount, 1);
+
+  await manager.stop("execution-good");
+});

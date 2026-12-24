@@ -15,7 +15,7 @@ const {
 } = require("../utils/errors");
 const logger = require("../utils/logger");
 const {
-  workflowRepository,
+  workflowRepository: defaultWorkflowRepo,
 } = require("../repositories/workflow.repository");
 class ExecutionManager {
   #active = new Map();
@@ -24,16 +24,17 @@ class ExecutionManager {
   #writeQueues = new Map();
   #writeErrors = new Map();
 
-  constructor({
-    eventBus = defaultBus,
-    executionRepository = defaultRepo,
-    actionHandler = new ActionHandler(),
-  } = {}) {
-    this.eventBus = eventBus;
-    this.repo = executionRepository;
-    this.actionHandler = actionHandler;
-  }
-
+ constructor({
+  eventBus = defaultBus,
+  executionRepository = defaultRepo,
+  actionHandler = new ActionHandler(),
+  workflowRepository = defaultWorkflowRepo,
+} = {}) {
+  this.eventBus = eventBus;
+  this.repo = executionRepository;
+  this.actionHandler = actionHandler;
+  this.workflowRepo = workflowRepository;
+}
   // Serialize database writes for each execution.
   #enqueue(id, operation) {
     const previous = this.#writeQueues.get(id) || Promise.resolve();
@@ -329,10 +330,9 @@ class ExecutionManager {
       if (this.#active.has(id)) continue;
 
       // Retrieve the original workflow.
-      const workflow = await workflowRepository.findById(
-        execution.workflowId
-      );
-
+      const workflow = await this.workflowRepo.findById(
+  execution.workflowId
+);
       if (!workflow) {
         throw new Error(
           `Workflow ${execution.workflowId} not found`
